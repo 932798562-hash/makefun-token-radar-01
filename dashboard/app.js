@@ -1,9 +1,11 @@
 /* Token Launch Radar — the dashboard. Vanilla JS, no imports, no network.
    Reads window.RADAR (written next to this page as ../data.js by main.ts) and
-   renders: a header with the snapshot's vital signs, the value model and its
-   category multiples, a filterable board of pre-token protocols, a per-protocol
-   detail view with the value breakdown and the farm plan, and the already-
-   trading comparables the multiples were learned from. */
+   renders: a header with the snapshot's vital signs and a full accounting of
+   its 758 protocols, a reprice sandbox, a filterable board of pre-token
+   protocols ranked by expected implied value (a fitted launch value times
+   the launch odds), a per-protocol detail view with the value breakdown, the
+   honest range and the costed farm plan, the fitted model with its held-out
+   validation table, and the already-trading comparables it was trained on. */
 
 (function () {
   'use strict';
@@ -12,6 +14,7 @@
   var app = document.getElementById('app');
   if (!R || !app) return;
 
+  var M = R.model;
   var PAGE = 200;
 
   var state = {
@@ -22,6 +25,8 @@
     sort: 'implied',
     showAll: false,
     detail: null,
+    scale: 1,
+    useOdds: true,
   };
 
   // ------------------------------------------------------------ formatting
@@ -40,6 +45,10 @@
     return (v > 0 ? '+' : '') + v.toFixed(2) + '%';
   }
 
+  function fmtOdds(o) {
+    return Math.round(o * 100).toString() + '%';
+  }
+
   function fmtAge(days) {
     if (days === null || days === undefined) return '—';
     return days.toString() + 'd';
@@ -49,6 +58,10 @@
     return x.toFixed(2) + 'x';
   }
 
+  function fmtInt(n) {
+    return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  }
+
   // ------------------------------------------------------------ tiny DOM kit
 
   function h(tag, cls, text) {
@@ -56,13 +69,6 @@
     if (cls) el.className = cls;
     if (text !== undefined && text !== null) el.textContent = text;
     return el;
-  }
-
-  function append(parent) {
-    for (var i = 1; i < arguments.length; i++) {
-      if (arguments[i]) parent.appendChild(arguments[i]);
-    }
-    return parent;
   }
 
   function clear(el) {
@@ -92,6 +98,17 @@
     return row.watchlist;
   }).length;
 
+  // ------------------------------------------------------------ the sandbox
+
+  function isRepriced() {
+    return state.scale !== 1 || !state.useOdds;
+  }
+
+  function effValue(row) {
+    if (!isRepriced()) return row.implied_value_usd;
+    return Math.max(1, Math.round(row.fitted_value_usd * state.scale * (state.useOdds ? row.odds : 1)));
+  }
+
   function filteredRows() {
     var q = state.q.trim().toLowerCase();
     var out = R.rows.filter(function (row) {
@@ -102,7 +119,7 @@
       return true;
     });
     var by = {
-      implied: function (a, b) { return b.implied_value_usd - a.implied_value_usd; },
+      implied: function (a, b) { return effValue(b) - effValue(a); },
       tvl: function (a, b) { return b.tvl_usd - a.tvl_usd; },
       change: function (a, b) {
         var av = a.change_7d === null ? -Infinity : a.change_7d;
@@ -114,7 +131,7 @@
         var bv = b.age_days === null ? -1 : b.age_days;
         return bv - av;
       },
-      multiple: function (a, b) { return b.multiple_used - a.multiple_used; },
+      odds: function (a, b) { return b.odds - a.odds; },
       name: function (a, b) { return a.name < b.name ? -1 : a.name > b.name ? 1 : 0; },
     };
     out.sort(by[state.sort] || by.implied);
@@ -134,13 +151,11 @@
       h(
         'p',
         'subtitle',
-        'Protocols with real traction and no token yet, ranked by what that token might be worth. Snapshot of ' +
+        'Protocols with real traction and no token yet, ranked by expected implied value: what the ' +
+          'token would be worth if it launched, fitted from the protocols that already trade, times ' +
+          'the odds that a launch happens at all. Snapshot of ' +
           R.as_of +
-          ': ' +
-          R.counts.protocols +
-          ' protocols scanned, ' +
-          R.counts.tokenized +
-          ' already trading and set aside as comparables.'
+          '.'
       )
     );
 
@@ -152,72 +167,47 @@
       return c;
     }
     stats.appendChild(chip(R.counts.protocols.toString(), 'Protocols scanned'));
-    stats.appendChild(chip((R.counts.ranked !== undefined ? R.counts.ranked : R.counts.pre_token).toString(), 'Pre-token ranked', 'green'));
+    stats.appendChild(chip(R.counts.ranked.toString(), 'Pre-token ranked', 'green'));
     stats.appendChild(chip(watchCovered + '/' + R.counts.watchlist, 'Watchlist covered', 'gold'));
-    stats.appendChild(chip(fmtMoney(combinedImplied), 'Combined implied value'));
+    stats.appendChild(chip(fmtMoney(combinedImplied), 'Combined expected value'));
     head.appendChild(stats);
     parent.appendChild(head);
   }
 
-  function renderModel(parent) {
-    var panel = h('section', 'panel');
-    panel.appendChild(h('h2', null, 'How implied value is derived'));
-    panel.appendChild(
+  function renderLedger(parent) {
+    var box = h('div', 'ledger');
+    var reasonParts = [];
+    ['category', 'version', 'name', 'exchange'].forEach(function (k) {
+      if (R.set_aside.by_reason[k] > 0) reasonParts.push(k + ' ' + R.set_aside.by_reason[k]);
+    });
+    box.appendChild(
       h(
         'p',
         null,
-        'Every protocol that already trades shows what the market pays per dollar of TVL in its category. ' +
-          'A pre-token protocol is priced off that category multiple — the median market cap / TVL of its ' +
-          'trading peers, shrunk toward the global median when the sample is small — multiplied by its own ' +
-          'TVL, then adjusted for its 7-day TVL growth (a rising protocol is worth more than a shrinking ' +
-          'one) and for its track record (a protocol that has run for years is priced closer to its peers ' +
-          'than one that appeared last month).'
+        'All ' +
+          R.counts.protocols +
+          ' protocols accounted for: ' +
+          R.counts.ranked +
+          ' ranked on the board · ' +
+          R.counts.tokenized +
+          ' already trading (the model\u2019s training set and comparables) · ' +
+          R.set_aside.total +
+          ' pre-token set aside by the watchlist\u2019s own rules (' +
+          reasonParts.join(' · ') +
+          ') — wrapped, staked, bridged, versioned and exchange products whose token story already trades, or is not a launch of their own.'
       )
     );
-
-    if (R.set_aside) {
-      var reasonParts = [];
-      ['category', 'version', 'name', 'exchange'].forEach(function (k) {
-        if (R.set_aside.by_reason[k] > 0) reasonParts.push(k + ' ' + R.set_aside.by_reason[k]);
-      });
-      panel.appendChild(
-        h(
-          'p',
-          'note',
-          R.set_aside.total +
-            ' pre-token protocols are set aside, not ranked: wrapped, staked or bridged products of tokens ' +
-            'that already trade, versioned duplicates and exchange products — the same rule that builds ' +
-            'the watchlist.' +
-            (reasonParts.length ? ' By reason: ' + reasonParts.join(' · ') + '.' : '')
-        )
-      );
+    var bar = h('div', 'ledger-bar');
+    function seg(cls, n) {
+      var s = h('span', cls);
+      s.style.width = (n / R.counts.protocols) * 100 + '%';
+      return s;
     }
-
-    var withSamples = R.multiples
-      .filter(function (m) { return m.samples > 0; })
-      .slice()
-      .sort(function (a, b) { return b.multiple - a.multiple; })
-      .slice(0, 18);
-
-    var table = h('table', 'mini');
-    var thead = h('thead');
-    var hrow = h('tr');
-    ['Category', 'Multiple', 'Trading peers'].forEach(function (label, i) {
-      hrow.appendChild(h('th', i === 0 ? null : 'num', label));
-    });
-    thead.appendChild(hrow);
-    table.appendChild(thead);
-    var tbody = h('tbody');
-    withSamples.forEach(function (m) {
-      var tr = h('tr');
-      tr.appendChild(h('td', null, m.category));
-      tr.appendChild(h('td', 'num', fmtMult(m.multiple)));
-      tr.appendChild(h('td', 'num', m.samples.toString()));
-      tbody.appendChild(tr);
-    });
-    table.appendChild(tbody);
-    panel.appendChild(table);
-    parent.appendChild(panel);
+    bar.appendChild(seg('seg-ranked', R.counts.ranked));
+    bar.appendChild(seg('seg-live', R.counts.tokenized));
+    bar.appendChild(seg('seg-aside', R.set_aside.total));
+    box.appendChild(bar);
+    parent.appendChild(box);
   }
 
   function renderControls(parent, onChange) {
@@ -269,11 +259,11 @@
 
     var sortSel = document.createElement('select');
     [
-      ['implied', 'Sort: implied value'],
+      ['implied', 'Sort: expected value'],
       ['tvl', 'Sort: TVL'],
       ['change', 'Sort: 7d change'],
       ['age', 'Sort: age'],
-      ['multiple', 'Sort: category multiple'],
+      ['odds', 'Sort: launch odds'],
       ['name', 'Sort: name A–Z'],
     ].forEach(function (pair) {
       var o = document.createElement('option');
@@ -291,6 +281,57 @@
 
     parent.appendChild(bar);
     return bar;
+  }
+
+  function renderSandbox(parent, onChange) {
+    var box = h('div', 'sandbox');
+    box.appendChild(h('span', 'sandbox-title', 'Reprice sandbox'));
+
+    var sliderLabel = h('label', 'sandbox-item');
+    sliderLabel.appendChild(document.createTextNode('Value scale '));
+    var sliderVal = h('span', 'sandbox-val', '×' + state.scale.toFixed(2));
+    var slider = document.createElement('input');
+    slider.type = 'range';
+    slider.min = '0.5';
+    slider.max = '2';
+    slider.step = '0.05';
+    slider.value = state.scale.toString();
+    slider.addEventListener('input', function () {
+      state.scale = parseFloat(slider.value);
+      sliderVal.textContent = '×' + state.scale.toFixed(2);
+      onChange();
+    });
+    sliderLabel.appendChild(slider);
+    sliderLabel.appendChild(sliderVal);
+    box.appendChild(sliderLabel);
+
+    var oddsLabel = h('label', 'check');
+    var oddsBox = document.createElement('input');
+    oddsBox.type = 'checkbox';
+    oddsBox.checked = state.useOdds;
+    oddsBox.addEventListener('change', function () {
+      state.useOdds = oddsBox.checked;
+      onChange();
+    });
+    oddsLabel.appendChild(oddsBox);
+    oddsLabel.appendChild(document.createTextNode('Apply launch odds'));
+    box.appendChild(oddsLabel);
+
+    var reset = h('button', null, 'Reset');
+    reset.addEventListener('click', function () {
+      state.scale = 1;
+      state.useOdds = true;
+      slider.value = '1';
+      sliderVal.textContent = '×1.00';
+      oddsBox.checked = true;
+      onChange();
+    });
+    box.appendChild(reset);
+
+    box.appendChild(
+      h('span', 'sandbox-note', 'Sandbox only: it rescales every fitted value and can drop the odds discount to show the board underneath. The official board never changes.')
+    );
+    parent.appendChild(box);
   }
 
   function boardRow(row) {
@@ -320,8 +361,8 @@
     tr.appendChild(pct);
 
     tr.appendChild(h('td', 'num', fmtAge(row.age_days)));
-    tr.appendChild(h('td', 'num', fmtMult(row.multiple_used)));
-    tr.appendChild(h('td', 'num implied', fmtMoney(row.implied_value_usd)));
+    tr.appendChild(h('td', 'num', fmtOdds(row.odds)));
+    tr.appendChild(h('td', 'num implied' + (isRepriced() ? ' repriced' : ''), fmtMoney(effValue(row))));
 
     tr.addEventListener('click', function () {
       state.detail = row.slug;
@@ -343,8 +384,8 @@
       ['TVL', 'num'],
       ['7d %', 'num'],
       ['Age', 'num'],
-      ['Mult', 'num'],
-      ['Implied value', 'num'],
+      ['Odds', 'num'],
+      [isRepriced() ? 'Repriced value' : 'Expected value', 'num'],
     ].forEach(function (pair) {
       hrow.appendChild(h('th', pair[1], pair[0]));
     });
@@ -371,6 +412,144 @@
     }
   }
 
+  function renderModel(parent) {
+    var panel = h('section', 'panel');
+    panel.appendChild(h('h2', null, 'How the expected value is fitted — and checked'));
+    panel.appendChild(
+      h(
+        'p',
+        null,
+        'Two steps, both from the snapshot\u2019s own numbers. First, a fitted value: on the ' +
+          M.training_size +
+          ' protocols that already trade with a Gecko id and a real market cap, log(market cap) is ' +
+          'fitted by least squares. Second, launch odds: the share of a protocol\u2019s category-and-age ' +
+          'group that already has a token. Expected value = fitted value × odds, so a protocol is ' +
+          'discounted both for what its token would be worth and for whether it launches one at all.'
+      )
+    );
+
+    var c = M.coefficients;
+    function term(coef, label) {
+      return (coef < 0 ? ' − ' : ' + ') + Math.abs(coef).toFixed(3) + ' × ' + label;
+    }
+    var eq = 'log(market cap) = ' + c.intercept.toFixed(3) + term(c.log_tvl, 'log(TVL)');
+    if (c.growth !== null) eq += term(c.growth, '7-day growth');
+    if (c.log_age !== null) eq += term(c.log_age, 'log(age in days)');
+    if (M.uses_category) eq += ' + category offset';
+    var lines = h('div', 'model-lines');
+    var l = h('div', 'line');
+    l.appendChild(h('span', 'what', 'Fitted model (' + M.selected_label + ', fitted on all ' + M.training_size + ' trading protocols)'));
+    l.appendChild(h('span', 'amount', eq));
+    lines.appendChild(l);
+    panel.appendChild(lines);
+
+    panel.appendChild(
+      h(
+        'p',
+        null,
+        'Every candidate term had to earn its place out of sample: five folds by slug hash, two ' +
+          'different salts, ten holdout sets, each protocol predicted only by models that never saw ' +
+          'it. The winner has the lowest median absolute log error on held-out data; ties go to the ' +
+          'simpler model. Terms that did not generalise were dropped, and the table shows it.'
+      )
+    );
+
+    var table = h('table', 'mini');
+    var thead = h('thead');
+    var hrow = h('tr');
+    ['Candidate model', 'Features', 'Holdout error', 'Typical miss', 'Verdict'].forEach(function (label, i) {
+      hrow.appendChild(h('th', i >= 2 && i <= 3 ? 'num' : null, label));
+    });
+    thead.appendChild(hrow);
+    table.appendChild(thead);
+    var tbody = h('tbody');
+    M.candidates.forEach(function (cand) {
+      var tr = h('tr');
+      tr.appendChild(h('td', null, cand.label));
+      tr.appendChild(h('td', null, cand.features));
+      tr.appendChild(h('td', 'num', cand.holdout_error.toFixed(4)));
+      tr.appendChild(h('td', 'num', '×' + Math.exp(cand.holdout_error).toFixed(2)));
+      tr.appendChild(h('td', cand.selected ? 'sel' : null, cand.selected ? 'Selected' : 'Dropped'));
+      tbody.appendChild(tr);
+    });
+    table.appendChild(tbody);
+    panel.appendChild(table);
+
+    panel.appendChild(
+      h(
+        'p',
+        'note',
+        'Honest ranges: each row\u2019s range is the fitted value scaled by the winner\u2019s own held-out ' +
+          'residuals — the middle half of its out-of-sample predictions landed between ×' +
+          Math.exp(M.residual_q25).toFixed(2) +
+          ' and ×' +
+          Math.exp(M.residual_q75).toFixed(2) +
+          ' of the actual market cap — then discounted by the same odds. Launch odds: the global base ' +
+          'rate is ' +
+          Math.round(M.global_odds * 100) +
+          '% of all protocols; group rates are smoothed toward it, categories with fewer than ten ' +
+          'protocols fall back to their age band, and an unknown listing day takes the global rate.'
+      )
+    );
+
+    if (M.uses_category && M.category_offsets.length) {
+      panel.appendChild(h('h2', null, 'Category offsets in the fitted model'));
+      var ot = h('table', 'mini');
+      var ohead = h('thead');
+      var orow = h('tr');
+      ['Category', 'Offset (log points)', 'Trading samples'].forEach(function (label, i) {
+        orow.appendChild(h('th', i === 0 ? null : 'num', label));
+      });
+      ohead.appendChild(orow);
+      ot.appendChild(ohead);
+      var obody = h('tbody');
+      M.category_offsets.forEach(function (o) {
+        var tr = h('tr');
+        tr.appendChild(h('td', null, o.category));
+        tr.appendChild(h('td', 'num', (o.offset >= 0 ? '+' : '') + o.offset.toFixed(3)));
+        tr.appendChild(h('td', 'num', o.samples.toString()));
+        obody.appendChild(tr);
+      });
+      ot.appendChild(obody);
+      panel.appendChild(ot);
+    }
+
+    panel.appendChild(h('h2', null, 'For reference: the raw category multiples'));
+    panel.appendChild(
+      h(
+        'p',
+        'note',
+        'The simpler anchor this model replaces: each category\u2019s median market cap / TVL among its ' +
+          'trading peers, shrunk toward the global median. Kept on the page so the fitted model can be ' +
+          'eyeballed against the rule of thumb.'
+      )
+    );
+    var withSamples = R.multiples
+      .filter(function (m) { return m.samples > 0; })
+      .slice()
+      .sort(function (a, b) { return b.multiple - a.multiple; })
+      .slice(0, 18);
+    var mt = h('table', 'mini');
+    var mhead = h('thead');
+    var mrow = h('tr');
+    ['Category', 'Multiple', 'Trading peers'].forEach(function (label, i) {
+      mrow.appendChild(h('th', i === 0 ? null : 'num', label));
+    });
+    mhead.appendChild(mrow);
+    mt.appendChild(mhead);
+    var mbody = h('tbody');
+    withSamples.forEach(function (m) {
+      var tr = h('tr');
+      tr.appendChild(h('td', null, m.category));
+      tr.appendChild(h('td', 'num', fmtMult(m.multiple)));
+      tr.appendChild(h('td', 'num', m.samples.toString()));
+      mbody.appendChild(tr);
+    });
+    mt.appendChild(mbody);
+    panel.appendChild(mt);
+    parent.appendChild(panel);
+  }
+
   function renderLive(parent) {
     var panel = h('section', 'panel');
     panel.appendChild(h('h2', null, 'Already trading — the comparables'));
@@ -380,9 +559,11 @@
         'note',
         'These ' +
           R.counts.tokenized +
-          ' protocols already have a token. They are not on the board; they anchor it. ' +
-          'Each category multiple above is the median of these market cap / TVL ratios, so the ' +
-          'pre-token estimates are priced the way the market already prices their peers.'
+          ' protocols already have a token. They are not on the board; they train it. The fitted ' +
+          'model above is learned from the ' +
+          M.training_size +
+          ' of them that carry a Gecko id and a real market cap, and the launch odds are counted ' +
+          'over all of them.'
       )
     );
     var table = h('table', 'live');
@@ -402,8 +583,7 @@
     var tbody = h('tbody');
     R.live.slice(0, 25).forEach(function (row) {
       var tr = h('tr');
-      var nameCell = h('td', null, row.name);
-      tr.appendChild(nameCell);
+      tr.appendChild(h('td', null, row.name));
       tr.appendChild(h('td', 'symbol', row.symbol || '—'));
       tr.appendChild(h('td', 'num', fmtMoney(row.tvl_usd)));
       tr.appendChild(h('td', 'num', fmtMoney(row.mcap_usd)));
@@ -423,7 +603,8 @@
         null,
         'Data: DefiLlama protocol snapshot, ' +
           R.as_of +
-          '. Implied values are model estimates of a future token\u2019s market value, not predictions that a token will launch.'
+          '. Expected values are model estimates — a fitted launch value times the modelled odds of ' +
+          'a launch — not predictions, and none of this is financial advice.'
       )
     );
     parent.appendChild(foot);
@@ -431,6 +612,7 @@
 
   function renderBoard() {
     renderHeader(app);
+    renderLedger(app);
     var tableHost = h('div');
     var countHost = h('div');
 
@@ -438,13 +620,26 @@
       clear(tableHost);
       clear(countHost);
       var rows = filteredRows();
-      countHost.appendChild(
-        h('p', 'note', 'Showing ' + Math.min(rows.length, state.showAll ? rows.length : PAGE) + ' of ' + rows.length + ' protocols. Click a row for its value breakdown and farm plan.')
-      );
+      var note =
+        'Showing ' +
+        Math.min(rows.length, state.showAll ? rows.length : PAGE) +
+        ' of ' +
+        rows.length +
+        ' protocols. Click a row for its value breakdown and farm plan.';
+      if (isRepriced()) {
+        note +=
+          ' Reprice sandbox is on (scale ×' +
+          state.scale.toFixed(2) +
+          ', odds ' +
+          (state.useOdds ? 'applied' : 'dropped') +
+          '): values and order are the sandbox\u2019s; official ranks are unchanged.';
+      }
+      countHost.appendChild(h('p', 'note', note));
       renderBoardTable(tableHost, rows);
     }
 
     renderControls(app, paint);
+    renderSandbox(app, paint);
     app.appendChild(countHost);
     app.appendChild(tableHost);
     paint();
@@ -460,6 +655,33 @@
       if (R.rows[i].slug === slug) return R.rows[i];
     }
     return null;
+  }
+
+  function rangeBar(row) {
+    var wrap = h('div', 'range-wrap');
+    var lo = Math.max(1, row.value_lo_usd);
+    var hi = Math.max(lo + 1, row.value_hi_usd);
+    var mid = row.implied_value_usd;
+    var min = Math.log(lo / 2);
+    var max = Math.log(hi * 2);
+    function pos(v) {
+      return (((Math.log(Math.max(1, v)) - min) / (max - min)) * 100).toFixed(1) + '%';
+    }
+    var bar = h('div', 'range-bar');
+    var seg = h('div', 'range-seg');
+    seg.style.left = pos(lo);
+    seg.style.width = (((Math.log(hi) - Math.log(lo)) / (max - min)) * 100).toFixed(1) + '%';
+    var dot = h('div', 'range-dot');
+    dot.style.left = pos(mid);
+    bar.appendChild(seg);
+    bar.appendChild(dot);
+    wrap.appendChild(bar);
+    var labels = h('div', 'range-labels');
+    labels.appendChild(h('span', null, fmtMoney(lo)));
+    labels.appendChild(h('span', null, 'expected ' + fmtMoney(mid)));
+    labels.appendChild(h('span', null, fmtMoney(hi)));
+    wrap.appendChild(labels);
+    return wrap;
   }
 
   function renderDetail(row) {
@@ -491,39 +713,58 @@
     grid.appendChild(stat('7d change', fmtPct(row.change_7d)));
     grid.appendChild(stat('Age', fmtAge(row.age_days)));
     grid.appendChild(stat('Chains', row.chains.join(', ') || '—'));
-    grid.appendChild(stat('Status', 'Records no token yet'));
-    grid.appendChild(stat('Implied value', fmtMoney(row.implied_value_usd)));
+    grid.appendChild(stat('Launch odds', fmtOdds(row.odds)));
+    grid.appendChild(stat('Expected value', fmtMoney(row.implied_value_usd)));
     app.appendChild(grid);
 
     var panel = h('section', 'panel');
     panel.appendChild(h('h2', null, 'Value model'));
     var lines = h('div', 'model-lines');
-    var base = row.tvl_usd * row.multiple_used;
     function line(what, amount, cls) {
       var l = h('div', 'line' + (cls ? ' ' + cls : ''));
       l.appendChild(h('span', 'what', what));
       l.appendChild(h('span', 'amount', amount));
       return l;
     }
-    lines.appendChild(line('TVL × category multiple (' + fmtMult(row.multiple_used) + ')', fmtMoney(base)));
-    lines.appendChild(line('× growth adjustment (7d TVL)', '×' + row.growth_mult.toFixed(3)));
-    lines.appendChild(line('× maturity adjustment (track record)', '×' + row.maturity_mult.toFixed(3)));
-    lines.appendChild(line('= implied value', fmtMoney(row.implied_value_usd), 'total'));
+    lines.appendChild(line('Fitted value if it launches (' + M.selected_label + ' model)', fmtMoney(row.fitted_value_usd)));
+    lines.appendChild(line('× launch odds for its category and age band', fmtOdds(row.odds)));
+    lines.appendChild(line('= expected implied value', fmtMoney(row.implied_value_usd), 'total'));
     panel.appendChild(lines);
+    panel.appendChild(rangeBar(row));
     panel.appendChild(
       h(
         'p',
         'note',
-        'The multiple is the shrunk median market cap / TVL of already-trading ' +
-          (row.category || 'protocols') +
-          ' peers. Growth lifts the estimate when TVL is rising and cuts it when TVL is shrinking; maturity ' +
-          'discounts young protocols and fades as the track record lengthens.'
+        'The bar is the honest range: the middle half of the model\u2019s held-out predictions, scaled ' +
+          'onto this protocol and discounted by the same odds. It is wide because launches are — the ' +
+          'point estimate ranks the board, the range says how much to trust it.'
       )
     );
     app.appendChild(panel);
 
     var plan = h('section', 'panel');
     plan.appendChild(h('h2', null, 'Farm plan'));
+    var cost = row.cost;
+    plan.appendChild(
+      h(
+        'div',
+        'cost-line',
+        'Costed plan: $' +
+          cost.gas_usd +
+          ' gas + $' +
+          cost.friction_usd +
+          ' friction on $' +
+          fmtInt(cost.capital_usd) +
+          ' of working capital over about ' +
+          cost.weeks +
+          ' weeks — $' +
+          cost.total_cost_usd +
+          ' all in. Expected airdrop slice on the plan\u2019s stated assumptions: ' +
+          fmtMoney(cost.expected_reward_usd) +
+          ', which ' +
+          (cost.covers_costs ? 'covers those costs.' : 'does not cover those costs.')
+      )
+    );
     var ol = h('ol', 'steps');
     row.farm_steps.forEach(function (step) {
       ol.appendChild(h('li', null, step));
