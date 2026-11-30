@@ -111,7 +111,7 @@ writeFileSync(
 
 process.stdout.write(
   `token-radar: snapshot of ${snapshot.as_of}: ${radar.counts.protocols} protocols, ` +
-    `${radar.counts.pre_token} pre-token ranked, ${radar.counts.tokenized} already trading, ` +
+    `${radar.counts.ranked} ranked of ${radar.counts.pre_token} pre-token, ${radar.counts.tokenized} already trading, ` +
     `watchlist ${radar.counts.watchlist}/${snapshot.watchlist.length} covered\n` +
     `token-radar: wrote board.json (${board.length} rows), data.js, dashboard/ (${dashFiles.length} files), ` +
     `screenshots/ (${shots.length} images) and dossier.json to ${out}\n`,
