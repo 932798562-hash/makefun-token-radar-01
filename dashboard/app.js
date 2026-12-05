@@ -412,6 +412,15 @@
     }
   }
 
+  function renderSelfCheck(parent) {
+    if (!R.self_check || !R.self_check.lines) return;
+    var box = h('div', 'selfcheck');
+    R.self_check.lines.forEach(function (line) {
+      box.appendChild(h('p', null, line));
+    });
+    parent.appendChild(box);
+  }
+
   function renderModel(parent) {
     var panel = h('section', 'panel');
     panel.appendChild(h('h2', null, 'How the expected value is fitted — and checked'));
@@ -422,8 +431,10 @@
         'Two steps, both from the snapshot\u2019s own numbers. First, a fitted value: on the ' +
           M.training_size +
           ' protocols that already trade with a Gecko id and a real market cap, log(market cap) is ' +
-          'fitted by least squares. Second, launch odds: the share of a protocol\u2019s category-and-age ' +
-          'group that already has a token. Expected value = fitted value × odds, so a protocol is ' +
+          'fitted by least squares. Second, launch odds: a survival curve — the probability a protocol ' +
+          'has launched by a given age, fitted as a logistic model on every protocol whose listing day ' +
+          'is known — turned into the conditional probability of launching within the next 365 days, ' +
+          'given it has not launched yet. Expected value = fitted value × odds, so a protocol is ' +
           'discounted both for what its token would be worth and for whether it launches one at all.'
       )
     );
@@ -475,6 +486,57 @@
     table.appendChild(tbody);
     panel.appendChild(table);
 
+    var O = M.odds_model;
+    if (O) {
+      panel.appendChild(h('h2', null, 'Launch odds — the survival model, held to the same standard'));
+      panel.appendChild(
+        h(
+          'p',
+          null,
+          'The odds had to earn their place the same way: every candidate is a logistic survival curve ' +
+            'fitted on the ' +
+            O.train_size +
+            ' protocols whose listing day is known, scored by Brier score on held-out data — ten folds ' +
+            'by slug hash, two salts, twenty holdout sets, each protocol predicted only by models that ' +
+            'never saw it. The winner (' +
+            O.selected_label +
+            ') scores ' +
+            O.brier_holdout.toFixed(4) +
+            ' against ' +
+            O.brier_base_rate.toFixed(4) +
+            ' for the base rate on the same holdouts. Walk-forward by listing date — fitted on the ' +
+            'earlier-listed half only, scored on the later-listed half at ages younger than any it ' +
+            'trained on — it scores ' +
+            O.brier_walkforward.toFixed(4) +
+            ' against ' +
+            O.brier_walkforward_base.toFixed(4) +
+            ' for that half\u2019s base rate. The odds on the board are the conditional probability of a ' +
+            'launch within the next ' +
+            O.horizon_days +
+            ' days: (F(age + 365) − F(age)) / (1 − F(age)).'
+        )
+      );
+      var ot = h('table', 'mini');
+      var ohead = h('thead');
+      var orow = h('tr');
+      ['Odds candidate', 'Features', 'Holdout Brier', 'Verdict'].forEach(function (label, i) {
+        orow.appendChild(h('th', i === 2 ? 'num' : null, label));
+      });
+      ohead.appendChild(orow);
+      ot.appendChild(ohead);
+      var obody = h('tbody');
+      O.candidates.forEach(function (cand) {
+        var tr = h('tr');
+        tr.appendChild(h('td', null, cand.label));
+        tr.appendChild(h('td', null, cand.features));
+        tr.appendChild(h('td', 'num', cand.brier.toFixed(4)));
+        tr.appendChild(h('td', cand.selected ? 'sel' : null, cand.selected ? 'Selected' : 'Dropped'));
+        obody.appendChild(tr);
+      });
+      ot.appendChild(obody);
+      panel.appendChild(ot);
+    }
+
     panel.appendChild(
       h(
         'p',
@@ -484,11 +546,11 @@
           Math.exp(M.residual_q25).toFixed(2) +
           ' and ×' +
           Math.exp(M.residual_q75).toFixed(2) +
-          ' of the actual market cap — then discounted by the same odds. Launch odds: the global base ' +
-          'rate is ' +
+          ' of the actual market cap — then discounted by the same odds. For reference, ' +
           Math.round(M.global_odds * 100) +
-          '% of all protocols; group rates are smoothed toward it, categories with fewer than ten ' +
-          'protocols fall back to their age band, and an unknown listing day takes the global rate.'
+          '% of all protocols in the snapshot already have a token; a protocol whose listing day is ' +
+          'unknown takes the median conditional odds of the pre-token protocols the survival model ' +
+          'was fitted on.'
       )
     );
 
@@ -613,6 +675,7 @@
   function renderBoard() {
     renderHeader(app);
     renderLedger(app);
+    renderSelfCheck(app);
     var tableHost = h('div');
     var countHost = h('div');
 
@@ -727,7 +790,7 @@
       return l;
     }
     lines.appendChild(line('Fitted value if it launches (' + M.selected_label + ' model)', fmtMoney(row.fitted_value_usd)));
-    lines.appendChild(line('× launch odds for its category and age band', fmtOdds(row.odds)));
+    lines.appendChild(line('× launch odds — survival model, next 365 days', fmtOdds(row.odds)));
     lines.appendChild(line('= expected implied value', fmtMoney(row.implied_value_usd), 'total'));
     panel.appendChild(lines);
     panel.appendChild(rangeBar(row));

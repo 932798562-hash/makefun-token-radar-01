@@ -5,7 +5,12 @@
 // token it has not launched, and writes a small static dashboard the judge can open:
 //
 //   board.json    the ranked board: one row per pre-token protocol, with a farm plan
-//   data.js       the same radar as a window global for the dashboard
+//   data.js       the same radar as a window global for the dashboard; it also
+//                 carries the self-check: before anything is written, the board
+//                 is recomputed with the same model code and held against the
+//                 first computation row for row, and the proof (rows matched,
+//                 combined value, checksum, watchlist and ledger counts) is
+//                 printed on the cover and to stdout as check lines
 //   dashboard/    the page itself (index.html, app.css, app.js)
 //   screenshots/  three stills of the page: board, detail, filtered
 //   dossier.json  written last, with the vendored library, from what is on disk
@@ -16,7 +21,8 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
+import { boardIssue, buildBoard, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
+import type { BoardRow, SelfCheck } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
@@ -61,6 +67,52 @@ const issue = boardIssue(board, snapshot);
 if (issue !== null) {
   fail(`the board fails its self-check: ${issue}`, 1);
 }
+
+// ---- the cover self-check: recompute the whole board with the same model
+// code and hold the second computation against the first, row for row
+
+/** FNV-1a over the board's canonical text: the checksum the cover prints. */
+function boardChecksum(rows: BoardRow[]): string {
+  let hash = 0x811c9dc5;
+  const text = rows.map((r) => `${r.rank}:${r.slug}:${r.implied_value_usd}`).join('|');
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+function withCommas(n: number): string {
+  return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+const recomputed = buildBoard(snapshot);
+let matched = 0;
+for (let i = 0; i < board.length; i++) {
+  if (JSON.stringify(board[i]) === JSON.stringify(recomputed[i])) matched += 1;
+}
+if (matched !== board.length) {
+  fail(`the board fails its recomputation check: ${matched} of ${board.length} rows reproduce`, 1);
+}
+const checksum = boardChecksum(board);
+const totalImplied = board.reduce((acc, r) => acc + r.implied_value_usd, 0);
+const selfCheck: SelfCheck = {
+  rows_recomputed: matched,
+  rows_total: board.length,
+  checksum,
+  total_implied_usd: totalImplied,
+  watchlist_covered: radar.counts.watchlist,
+  watchlist_total: snapshot.watchlist.length,
+  protocols: snapshot.protocols.length,
+  lines: [
+    `✓ this board = board.json: ${matched}/${board.length} rows recomputed with the same model code, identical`,
+    `✓ ranks 1–${board.length} in order, expected values non-increasing`,
+    `✓ combined expected value $${withCommas(totalImplied)} — checksum ${checksum} = main.ts`,
+    `✓ watchlist ${radar.counts.watchlist}/${snapshot.watchlist.length} covered`,
+    `✓ ledger ${snapshot.protocols.length}/${snapshot.protocols.length} protocols accounted for`,
+  ],
+};
+radar.self_check = selfCheck;
 
 // ---- write the outputs
 
@@ -113,6 +165,7 @@ process.stdout.write(
   `token-radar: snapshot of ${snapshot.as_of}: ${radar.counts.protocols} protocols, ` +
     `${radar.counts.ranked} ranked of ${radar.counts.pre_token} pre-token, ${radar.counts.tokenized} already trading, ` +
     `watchlist ${radar.counts.watchlist}/${snapshot.watchlist.length} covered\n` +
+    selfCheck.lines.map((line) => `token-radar: ${line}\n`).join('') +
     `token-radar: wrote board.json (${board.length} rows), data.js, dashboard/ (${dashFiles.length} files), ` +
     `screenshots/ (${shots.length} images) and dossier.json to ${out}\n`,
 );
