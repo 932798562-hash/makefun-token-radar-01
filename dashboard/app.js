@@ -488,17 +488,19 @@
 
     var O = M.odds_model;
     if (O) {
-      panel.appendChild(h('h2', null, 'Launch odds — the survival model, held to the same standard'));
+      panel.appendChild(h('h2', null, 'Launch odds — a base rate with a leash, held to the same standard'));
       panel.appendChild(
         h(
           'p',
           null,
-          'The odds had to earn their place the same way: every candidate is a logistic survival curve ' +
-            'fitted on the ' +
+          'The odds had to earn their place the same way: every candidate below is fitted on the ' +
             O.train_size +
             ' protocols whose listing day is known, scored by Brier score on held-out data — ten folds ' +
             'by slug hash, two salts, twenty holdout sets, each protocol predicted only by models that ' +
-            'never saw it. The winner (' +
+            'never saw it. The survival curve is the best fit of the three — and its raw ' +
+            O.horizon_days +
+            '-day conditional probability, printed on its own, compresses every odd on the board into a ' +
+            'narrow low band. The shipped odds (' +
             O.selected_label +
             ') scores ' +
             O.brier_holdout.toFixed(4) +
@@ -510,10 +512,8 @@
             O.brier_walkforward.toFixed(4) +
             ' against ' +
             O.brier_walkforward_base.toFixed(4) +
-            ' for that half\u2019s base rate. The odds on the board are the conditional probability of a ' +
-            'launch within the next ' +
-            O.horizon_days +
-            ' days: (F(age + 365) − F(age)) / (1 − F(age)).'
+            ' for that half\u2019s base rate. The shipped odds keep the cell base rate as the skeleton ' +
+            'and let the survival conditional correct it by at most 0.05 in either direction.'
         )
       );
       var ot = h('table', 'mini');
