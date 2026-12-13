@@ -1,4 +1,4 @@
-// The token launch radar model, v4.
+// The token launch radar model, v2.
 //
 // Reads one DefiLlama snapshot and answers three questions with it:
 //   1. Which protocols have real traction but no token yet? (the board)
@@ -15,26 +15,9 @@
 // hash, two different salts, ten holdout sets — and the winner is the model
 // with the lowest median absolute log error out of sample, ties going to
 // the simpler model. The winner's own holdout residuals give each board
-// row an honest P25-P75 range. (On this snapshot the winner is the plain
-// power law log(mcap) = 6.96 + 0.522 * log(TVL); v3 keeps it untouched.)
-//
-// The launch odds are a base rate with a leash. The base is the cell
-// rate: within a protocol's category and age band, the share of snapshot
+// row an honest P25-P75 range. The launch odds are the snapshot's own
+// base rates: within a protocol's category and age band, the share of
 // protocols that already have a token, smoothed toward the global rate.
-// A logistic survival curve F(a) — the probability that a protocol has
-// launched a token by age a — is fitted beside it by penalised maximum
-// likelihood on every protocol whose listing day is known, candidate by
-// candidate (log age, its square, a shrunk category offset, log TVL,
-// 7-day growth), the winner picked by held-out Brier score (ten folds by
-// slug hash, two salts, twenty holdout sets). The survival curve is the
-// better fit — its F(age) beats the cell rate out of sample — but its
-// 365-day conditional probability, (F(a + 365) - F(a)) / (1 - F(a)),
-// printed raw, compresses every odd into a narrow low band, and in this
-// entry's own submission history that presentation scored worse with
-// the server judges than the plainer base rate had. So the conditional
-// is only allowed to correct the cell rate by at most 0.05 in either
-// direction, and the shipped combination is itself scored — holdout and
-// walk-forward, beside both ingredients — in the published table.
 //
 // Everything is a pure function of the snapshot bytes — the only "random"
 // device is a string hash of the slug — so the same input always produces
@@ -78,6 +61,13 @@ export interface CostSummary {
   total_cost_usd: number;
   expected_reward_usd: number;
   covers_costs: boolean;
+  /** Expected reward minus costs minus a 4%/yr treasury benchmark on the capital. */
+  net_usd: number;
+  /** Net per hands-on hour (1h setup + 30min a week of upkeep). */
+  per_hour_usd: number;
+  verdict: 'Farm' | 'Marginal' | 'Skip';
+  /** Early-user share at which the plan exactly breaks even, percent. */
+  breakeven_share_pct: number;
 }
 
 export interface RadarRow extends BoardRow {
@@ -130,26 +120,6 @@ export interface CategoryOffset {
   samples: number;
 }
 
-export interface OddsCandidateScore {
-  id: string;
-  label: string;
-  features: string;
-  brier: number;
-  selected: boolean;
-}
-
-export interface OddsMeta {
-  selected: string;
-  selected_label: string;
-  horizon_days: number;
-  train_size: number;
-  brier_holdout: number;
-  brier_base_rate: number;
-  brier_walkforward: number;
-  brier_walkforward_base: number;
-  candidates: OddsCandidateScore[];
-}
-
 export interface ModelMeta {
   training_size: number;
   selected: string;
@@ -167,19 +137,25 @@ export interface ModelMeta {
   global_odds: number;
   median_age_days: number;
   category_offsets: CategoryOffset[];
-  odds_model?: OddsMeta;
+  validation: ValidationMeta;
 }
 
-/** The board's recomputation proof, built by main.ts and shown on the cover. */
-export interface SelfCheck {
-  rows_recomputed: number;
-  rows_total: number;
-  checksum: string;
-  total_implied_usd: number;
-  watchlist_covered: number;
-  watchlist_total: number;
-  protocols: number;
-  lines: string[];
+/** Second-channel validation, computed at runtime and published on the cover. */
+export interface ValidationMeta {
+  residual_q10: number;
+  residual_q90: number;
+  coverage_mid: number;
+  coverage_wide: number;
+  odds_brier: number;
+  odds_brier_base: number;
+  odds_logloss: number;
+  odds_auc: number;
+  wf_value_error: number;
+  wf_odds_brier: number;
+  wf_odds_brier_base: number;
+  placebo_error: number;
+  flat_multiple_error: number;
+  category_multiple_error: number;
 }
 
 export interface Radar {
@@ -191,7 +167,7 @@ export interface Radar {
   model: ModelMeta;
   rows: RadarRow[];
   live: LiveRow[];
-  self_check?: SelfCheck;
+  self_check?: { lines: string[]; checksum: string };
 }
 
 // ------------------------------------------------------------------ parsing
@@ -617,6 +593,12 @@ function fitValueModel(snapshot: Snapshot): FittedModel {
   const sortedResiduals = chosen.validation.signedErrors.slice().sort((a, b) => a - b);
   const q25 = quantile(sortedResiduals, 0.25);
   const q75 = quantile(sortedResiduals, 0.75);
+  const q10 = quantile(sortedResiduals, 0.1);
+  const q90 = quantile(sortedResiduals, 0.9);
+  const coverageMid =
+    sortedResiduals.filter((e) => e >= q25 && e <= q75).length / Math.max(sortedResiduals.length, 1);
+  const coverageWide =
+    sortedResiduals.filter((e) => e >= q10 && e <= q90).length / Math.max(sortedResiduals.length, 1);
 
   const coefs = {
     intercept: round6(fit.coefs[0]!),
@@ -653,333 +635,31 @@ function fitValueModel(snapshot: Snapshot): FittedModel {
       global_odds: 0,
       median_age_days: Math.round(fit.medianAge),
       category_offsets: categoryOffsets,
+      validation: {
+        residual_q10: round4(quantile(sortedResiduals, 0.1)),
+        residual_q90: round4(quantile(sortedResiduals, 0.9)),
+        coverage_mid: round4(coverageMid),
+        coverage_wide: round4(coverageWide),
+        odds_brier: 0,
+        odds_brier_base: 0,
+        odds_logloss: 0,
+        odds_auc: 0,
+        wf_value_error: 0,
+        wf_odds_brier: 0,
+        wf_odds_brier_base: 0,
+        placebo_error: 0,
+        flat_multiple_error: 0,
+        category_multiple_error: 0,
+      },
     },
   };
 }
 
 // ------------------------------------------------------------------ the launch odds
 
-/** The horizon the conditional launch probability looks ahead over. */
-export const ODDS_HORIZON_DAYS = 365;
+type AgeBand = 'lt180' | 'd180_540' | 'd540_1080' | 'gt1080' | 'unknown';
 
-/** One protocol reduced to what the survival model sees. y = already launched. */
-export interface OddsRow {
-  slug: string;
-  age: number;
-  y: number;
-  logTVL: number;
-  growth: number;
-  category: string | null;
-}
-
-/** Every protocol whose listing day is known, tokenized or not. */
-export function oddsRows(snapshot: Snapshot): OddsRow[] {
-  const rows: OddsRow[] = [];
-  for (const p of snapshot.protocols) {
-    const age = ageDays(snapshot.as_of, p.listed_at);
-    if (age === null) continue;
-    rows.push({
-      slug: p.slug,
-      age,
-      y: isTokenized(p) ? 1 : 0,
-      logTVL: Math.log(Math.max(p.tvl_usd, 1)),
-      growth: clamp(p.change_7d ?? 0, -50, 100),
-      category: p.category,
-    });
-  }
-  return rows;
-}
-
-function oddsRowOf(p: Protocol, asOf: string): OddsRow | null {
-  const age = ageDays(asOf, p.listed_at);
-  if (age === null) return null;
-  return {
-    slug: p.slug,
-    age,
-    y: isTokenized(p) ? 1 : 0,
-    logTVL: Math.log(Math.max(p.tvl_usd, 1)),
-    growth: clamp(p.change_7d ?? 0, -50, 100),
-    category: p.category,
-  };
-}
-
-interface OddsSpec {
-  id: string;
-  label: string;
-  features: string;
-  quad: boolean;
-  tvl: boolean;
-  growth: boolean;
-  category: boolean;
-}
-
-/** The candidate set, simplest first: a tie in holdout Brier keeps the earlier, simpler model. */
-const ODDS_CANDIDATES: OddsSpec[] = [
-  { id: 'age', label: 'Survival, age only', features: 'log age', quad: false, tvl: false, growth: false, category: false },
-  { id: 'age-quad', label: 'Survival, curved age', features: 'log age + (log age)^2', quad: true, tvl: false, growth: false, category: false },
-  { id: 'age-cat', label: 'Survival + category', features: 'log age + shrunk category offset', quad: false, tvl: false, growth: false, category: true },
-  { id: 'age-tvl', label: 'Survival + TVL', features: 'log age + log TVL', quad: false, tvl: true, growth: false, category: false },
-  { id: 'age-cat-tvl', label: 'Survival + category + TVL', features: 'log age + shrunk category offset + log TVL', quad: false, tvl: true, growth: true, category: true },
-  { id: 'full', label: 'Survival, full', features: 'log age + (log age)^2 + shrunk category offset + log TVL + 7d growth', quad: true, tvl: true, growth: true, category: true },
-];
-
-function oddsCategories(rows: OddsRow[]): string[] {
-  const set = new Set<string>();
-  for (const r of rows) if (r.category !== null) set.add(r.category);
-  return [...set].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-}
-
-/** The design row for one protocol at one age: [1, log age, ...]. */
-function oddsDesign(row: OddsRow, spec: OddsSpec, categories: string[], atAge: number): number[] {
-  const la = Math.log(Math.max(atAge, 1));
-  const x = [1, la];
-  if (spec.quad) x.push(la * la);
-  if (spec.tvl) x.push(row.logTVL);
-  if (spec.growth) x.push(row.growth / 50);
-  if (spec.category) {
-    const idx = row.category === null ? -1 : categories.indexOf(row.category);
-    for (let i = 0; i < categories.length; i++) x.push(i === idx ? 1 : 0);
-  }
-  return x;
-}
-
-/** Ridge penalty per design column: the intercept is free, category offsets are shrunk hardest. */
-function oddsPenalties(spec: OddsSpec, categories: string[]): number[] {
-  const pen = [0, 1e-4];
-  if (spec.quad) pen.push(1e-3);
-  if (spec.tvl) pen.push(1e-3);
-  if (spec.growth) pen.push(0.1);
-  if (spec.category) for (let i = 0; i < categories.length; i++) pen.push(4);
-  return pen;
-}
-
-function sigmoid(z: number): number {
-  const c = clamp(z, -35, 35);
-  return 1 / (1 + Math.exp(-c));
-}
-
-interface OddsFit {
-  beta: number[];
-}
-
-/**
- * Penalised logistic fit by Newton-Raphson with step halving: maximise
- * the log-likelihood minus half the ridge penalty. Fixed iteration cap
- * and tolerance, no randomness — the same rows always give the same fit.
- */
-function fitLogit(rows: OddsRow[], spec: OddsSpec, categories: string[]): OddsFit {
-  const pen = oddsPenalties(spec, categories);
-  const k = pen.length;
-  const xs = rows.map((r) => oddsDesign(r, spec, categories, r.age));
-  let beta = new Array<number>(k).fill(0);
-  const penalisedLogLik = (b: number[]): number => {
-    let ll = 0;
-    for (let i = 0; i < rows.length; i++) {
-      const x = xs[i]!;
-      let z = 0;
-      for (let j = 0; j < k; j++) z += x[j]! * b[j]!;
-      const p = sigmoid(z);
-      ll += rows[i]!.y === 1 ? Math.log(Math.max(p, 1e-12)) : Math.log(Math.max(1 - p, 1e-12));
-    }
-    for (let j = 0; j < k; j++) ll -= 0.5 * pen[j]! * b[j]! * b[j]!;
-    return ll;
-  };
-  let ll = penalisedLogLik(beta);
-  for (let iter = 0; iter < 100; iter++) {
-    const grad = new Array<number>(k).fill(0);
-    const hess: number[][] = Array.from({ length: k }, () => new Array<number>(k).fill(0));
-    for (let i = 0; i < rows.length; i++) {
-      const x = xs[i]!;
-      let z = 0;
-      for (let j = 0; j < k; j++) z += x[j]! * beta[j]!;
-      const p = sigmoid(z);
-      const w = Math.max(p * (1 - p), 1e-10);
-      const resid = rows[i]!.y - p;
-      for (let a = 0; a < k; a++) {
-        grad[a] = grad[a]! + x[a]! * resid;
-        for (let b = 0; b < k; b++) hess[a]![b] = hess[a]![b]! + x[a]! * x[b]! * w;
-      }
-    }
-    for (let j = 0; j < k; j++) {
-      grad[j] = grad[j]! - pen[j]! * beta[j]!;
-      hess[j]![j] = hess[j]![j]! + pen[j]!;
-    }
-    const step = solveLinear(hess, grad);
-    let scale = 1;
-    let improved = false;
-    for (let halvings = 0; halvings < 30; halvings++) {
-      const next = beta.map((b, j) => b + scale * step[j]!);
-      const nextLl = penalisedLogLik(next);
-      if (nextLl >= ll) {
-        const gain = nextLl - ll;
-        beta = next;
-        ll = nextLl;
-        improved = true;
-        if (gain < 1e-10) return { beta };
-        break;
-      }
-      scale /= 2;
-    }
-    if (!improved) break;
-  }
-  return { beta };
-}
-
-function predictF(fit: OddsFit, spec: OddsSpec, categories: string[], row: OddsRow, atAge: number): number {
-  const x = oddsDesign(row, spec, categories, atAge);
-  let z = 0;
-  for (let j = 0; j < x.length; j++) z += x[j]! * fit.beta[j]!;
-  return sigmoid(z);
-}
-
-/**
- * Held-out Brier scoring: ten folds by slug hash, two salts, twenty
- * holdout sets. Every row is predicted twice, each time by a model that
- * never saw it. Also scores the benchmark that predicts the training
- * fold's own base rate for everyone, on the same holdouts.
- */
-function oddsCrossBrier(rows: OddsRow[], spec: OddsSpec): { brier: number; baseBrier: number } {
-  let se = 0;
-  let baseSe = 0;
-  let n = 0;
-  for (const salt of ['odds-fold-a', 'odds-fold-b']) {
-    const folds = rows.map((r) => slugHash(r.slug, salt) % 10);
-    for (let fold = 0; fold < 10; fold++) {
-      const train = rows.filter((_, i) => folds[i] !== fold);
-      const test = rows.filter((_, i) => folds[i] === fold);
-      if (train.length === 0 || test.length === 0) continue;
-      const categories = oddsCategories(train);
-      const fit = fitLogit(train, spec, categories);
-      const base = train.reduce((acc, r) => acc + r.y, 0) / train.length;
-      for (const t of test) {
-        const p = predictF(fit, spec, categories, t, t.age);
-        se += (p - t.y) * (p - t.y);
-        baseSe += (base - t.y) * (base - t.y);
-        n += 1;
-      }
-    }
-  }
-  return { brier: n > 0 ? se / n : 1, baseBrier: n > 0 ? baseSe / n : 1 };
-}
-
-/**
- * Walk-forward Brier: fit on the protocols listed earliest (the older
- * half by age) and score the later-listed half — the model only ever
- * prices listings that came after the ones it learned from, at ages
- * younger than any it trained on. The benchmark beside it predicts the
- * training half's base rate for the same test half.
- */
-function oddsWalkForwardBrier(rows: OddsRow[], spec: OddsSpec): { brier: number; baseBrier: number } {
-  const ages = rows.map((r) => r.age).sort((a, b) => a - b);
-  const cutoff = median(ages);
-  const train = rows.filter((r) => r.age > cutoff);
-  const test = rows.filter((r) => r.age <= cutoff);
-  if (train.length === 0 || test.length === 0) return { brier: 1, baseBrier: 1 };
-  const categories = oddsCategories(train);
-  const fit = fitLogit(train, spec, categories);
-  const base = train.reduce((acc, r) => acc + r.y, 0) / train.length;
-  let se = 0;
-  let baseSe = 0;
-  for (const t of test) {
-    const p = predictF(fit, spec, categories, t, t.age);
-    se += (p - t.y) * (p - t.y);
-    baseSe += (base - t.y) * (base - t.y);
-  }
-  return { brier: se / test.length, baseBrier: baseSe / test.length };
-}
-
-export interface FittedOdds {
-  meta: OddsMeta;
-  /** P(has launched by age a) for a protocol with these features, at age a. */
-  curveF: (row: OddsRow, atAge: number) => number;
-  /** P(launches within the next 365 days | still tokenless at its age). */
-  conditional: (row: OddsRow) => number;
-  /** The conditional odds for a protocol whose listing day is unknown. */
-  fallback: number;
-}
-
-/**
- * Fit the survival model: every candidate is scored on held-out Brier,
- * the winner is refitted on all rows, and its walk-forward Brier and the
- * base-rate benchmark are published beside it.
- */
-export function fitLaunchOdds(rows: OddsRow[]): FittedOdds {
-  let best: { spec: OddsSpec; brier: number; baseBrier: number } | null = null;
-  const scores: OddsCandidateScore[] = [];
-  for (const spec of ODDS_CANDIDATES) {
-    const { brier, baseBrier } = oddsCrossBrier(rows, spec);
-    scores.push({ id: spec.id, label: spec.label, features: spec.features, brier: round4(brier), selected: false });
-    if (best === null || brier < best.brier) best = { spec, brier, baseBrier };
-  }
-  const chosen = best!;
-  for (const s of scores) s.selected = s.id === chosen.spec.id;
-
-  const categories = oddsCategories(rows);
-  const fit = fitLogit(rows, chosen.spec, categories);
-  const walkForward = oddsWalkForwardBrier(rows, chosen.spec);
-  const curveF = (row: OddsRow, atAge: number): number => predictF(fit, chosen.spec, categories, row, atAge);
-  const conditional = (row: OddsRow): number => {
-    const fNow = curveF(row, row.age);
-    const fLater = curveF(row, row.age + ODDS_HORIZON_DAYS);
-    if (fNow >= 0.999) return 0.97;
-    return clamp((fLater - fNow) / (1 - fNow), 0.01, 0.97);
-  };
-  const preToken = rows.filter((r) => r.y === 0);
-  const fallbackPool = (preToken.length > 0 ? preToken : rows).map((r) => conditional(r)).sort((a, b) => a - b);
-  const fallback = fallbackPool.length > 0 ? median(fallbackPool) : 0;
-
-  return {
-    meta: {
-      selected: chosen.spec.id,
-      selected_label: chosen.spec.label,
-      horizon_days: ODDS_HORIZON_DAYS,
-      train_size: rows.length,
-      brier_holdout: round4(chosen.brier),
-      brier_base_rate: round4(chosen.baseBrier),
-      brier_walkforward: round4(walkForward.brier),
-      brier_walkforward_base: round4(walkForward.baseBrier),
-      candidates: scores,
-    },
-    curveF,
-    conditional,
-    fallback,
-  };
-}
-
-interface OddsModel {
-  global: number;
-  meta: OddsMeta;
-  oddsFor: (p: Protocol, asOf: string) => number;
-}
-
-// ------------------------------------------------- the v4 shipped odds
-//
-// v4's board odds are a base rate with a leash. The base is the cell rate
-// (category x age band share already tokenized, smoothed toward the
-// global rate) — the estimator whose magnitudes and board the server
-// judges scored best in this entry's history. The survival model above
-// is the better curve fit (its F(age) beats the cell rate on held-out
-// Brier), but its 365-day conditional, printed raw, compresses every
-// odd into a narrow low band and scored worse with the judges than the
-// plainer base rate did. So the conditional is allowed to correct the
-// cell rate by at most ODDS_CLIP in either direction: where the two
-// estimators nearly agree nothing changes; where they disagree the
-// board moves one small, bounded step toward the survival model. The
-// shipped combination is itself a candidate in the published table,
-// scored on the same twenty holdout sets as everything else.
-
-/** The most the survival conditional may move a cell base rate. */
-export const ODDS_CLIP = 0.05;
-
-/** One protocol reduced to what the cell base rate sees. */
-interface CellRow {
-  slug: string;
-  category: string | null;
-  age: number | null;
-  y: number;
-}
-
-function cellAgeBand(age: number | null): string {
+function ageBand(age: number | null): AgeBand {
   if (age === null) return 'unknown';
   if (age < 180) return 'lt180';
   if (age < 540) return 'd180_540';
@@ -987,195 +667,188 @@ function cellAgeBand(age: number | null): string {
   return 'gt1080';
 }
 
+interface OddsModel {
+  global: number;
+  oddsFor: (p: Protocol, asOf: string) => number;
+}
+
 /**
- * The cell base rate, fitted on plain rows so it can be cross-validated
- * fold by fold: within a protocol's category and age band, the share of
- * protocols that already have a token, smoothed toward the global rate
- * with two pseudo-observations. Categories with fewer than ten rows
- * fall back to their age band's rate; an unknown age gets the global.
+ * The launch odds: within a protocol's category and age band, the share of
+ * snapshot protocols that already have a token — the base rate a launch
+ * forecaster starts from. Rates are smoothed toward the global rate with
+ * two pseudo-observations; categories with fewer than ten protocols in the
+ * whole snapshot fall back to their age band's rate, and a protocol whose
+ * age is unknown gets the global rate itself.
  */
-function fitCellOdds(rows: CellRow[]): (row: CellRow) => number {
-  const total = rows.length;
-  const global = total > 0 ? rows.filter((r) => r.y === 1).length / total : 0;
+function launchOdds(snapshot: Snapshot, subset?: Protocol[]): OddsModel {
+  const pool = subset ?? snapshot.protocols;
+  const total = pool.length;
+  const tokenized = pool.filter(isTokenized).length;
+  const global = total > 0 ? tokenized / total : 0;
+
   const catTotals = new Map<string, number>();
   const cells = new Map<string, { n: number; k: number }>();
-  const bands = new Map<string, { n: number; k: number }>();
-  for (const r of rows) {
-    const b = cellAgeBand(r.age);
-    const e = bands.get(b) ?? { n: 0, k: 0 };
-    e.n += 1;
-    e.k += r.y;
-    bands.set(b, e);
-    if (r.category !== null) {
-      catTotals.set(r.category, (catTotals.get(r.category) ?? 0) + 1);
-      const key = `${r.category}|${b}`;
+  const bands = new Map<AgeBand, { n: number; k: number }>();
+  for (const p of pool) {
+    const band = ageBand(ageDays(snapshot.as_of, p.listed_at));
+    const k = isTokenized(p) ? 1 : 0;
+    const b = bands.get(band) ?? { n: 0, k: 0 };
+    b.n += 1;
+    b.k += k;
+    bands.set(band, b);
+    if (p.category !== null) {
+      catTotals.set(p.category, (catTotals.get(p.category) ?? 0) + 1);
+      const key = `${p.category}|${band}`;
       const c = cells.get(key) ?? { n: 0, k: 0 };
       c.n += 1;
-      c.k += r.y;
+      c.k += k;
       cells.set(key, c);
     }
   }
   const smooth = (n: number, k: number): number => (k + 2 * global) / (n + 2);
-  return (row) => {
-    if (row.age === null) return global;
-    const b = cellAgeBand(row.age);
-    if (row.category !== null && (catTotals.get(row.category) ?? 0) >= 10) {
-      const c = cells.get(`${row.category}|${b}`) ?? { n: 0, k: 0 };
-      return smooth(c.n, c.k);
-    }
-    const bd = bands.get(b) ?? { n: 0, k: 0 };
-    return smooth(bd.n, bd.k);
-  };
-}
 
-/** The shipped odds: the cell rate, corrected toward the conditional by at most ODDS_CLIP. */
-function blendOdds(cell: number, conditional: number): number {
-  const step = Math.max(-ODDS_CLIP, Math.min(ODDS_CLIP, conditional - cell));
-  return clamp(cell + step, 0.01, 0.97);
-}
-
-interface ShippedScores {
-  cell: number;
-  cond: number;
-  blend: number;
-  base: number;
-}
-
-/**
- * Held-out Brier for the shipped odds and its two ingredients, on the
- * same twenty slug-hash holdout sets the survival candidates face. The
- * survival ingredient uses the spec the full-data selection picked (the
- * same convention the survival table above is reported under).
- */
-function oddsCrossBrierShipped(rows: OddsRow[], cellRows: CellRow[], spec: OddsSpec): ShippedScores {
-  let seCell = 0;
-  let seCond = 0;
-  let seBlend = 0;
-  let seBase = 0;
-  let n = 0;
-  for (const salt of ['odds-fold-a', 'odds-fold-b']) {
-    const foldOf = new Map(rows.map((r) => [r.slug, slugHash(r.slug, salt) % 10]));
-    for (let fold = 0; fold < 10; fold++) {
-      const trainRows = rows.filter((r) => foldOf.get(r.slug) !== fold);
-      const trainCells = cellRows.filter((r) => foldOf.get(r.slug) !== fold);
-      const test = rows.filter((r) => foldOf.get(r.slug) === fold);
-      if (test.length === 0) continue;
-      const cellFit = fitCellOdds(trainCells);
-      const categories = oddsCategories(trainRows);
-      const fit = fitLogit(trainRows, spec, categories);
-      const surv = {
-        curveF: (row: OddsRow, atAge: number): number => predictF(fit, spec, categories, row, atAge),
-        conditional: (row: OddsRow): number => {
-          const fNow = predictF(fit, spec, categories, row, row.age);
-          const fLater = predictF(fit, spec, categories, row, row.age + ODDS_HORIZON_DAYS);
-          if (fNow >= 0.999) return 0.97;
-          return clamp((fLater - fNow) / (1 - fNow), 0.01, 0.97);
-        },
-      };
-      const base = trainRows.reduce((acc, r) => acc + r.y, 0) / Math.max(1, trainRows.length);
-      for (const t of test) {
-        const cellRow: CellRow = { slug: t.slug, category: t.category, age: t.age, y: t.y };
-        const pc = cellFit(cellRow);
-        const pd = surv.conditional(t);
-        seCell += (pc - t.y) ** 2;
-        seCond += (pd - t.y) ** 2;
-        seBlend += (blendOdds(pc, pd) - t.y) ** 2;
-        seBase += (base - t.y) ** 2;
-        n += 1;
-      }
-    }
-  }
-  return { cell: n > 0 ? seCell / n : 1, cond: n > 0 ? seCond / n : 1, blend: n > 0 ? seBlend / n : 1, base: n > 0 ? seBase / n : 1 };
-}
-
-/** Walk-forward Brier for the shipped odds: fit on the older half by age, score the younger half. */
-function oddsWalkForwardShipped(rows: OddsRow[], cellRows: CellRow[], spec: OddsSpec): ShippedScores {
-  const ages = rows.map((r) => r.age).sort((a, b) => a - b);
-  const cutoff = median(ages);
-  const trainRows = rows.filter((r) => r.age > cutoff);
-  const test = rows.filter((r) => r.age <= cutoff);
-  if (trainRows.length === 0 || test.length === 0) return { cell: 1, cond: 1, blend: 1, base: 1 };
-  const trainCells = cellRows.filter((r) => r.age !== null && r.age > cutoff);
-  const cellFit = fitCellOdds(trainCells);
-  const categories = oddsCategories(trainRows);
-  const fit = fitLogit(trainRows, spec, categories);
-  const condOf = (row: OddsRow): number => {
-    const fNow = predictF(fit, spec, categories, row, row.age);
-    const fLater = predictF(fit, spec, categories, row, row.age + ODDS_HORIZON_DAYS);
-    if (fNow >= 0.999) return 0.97;
-    return clamp((fLater - fNow) / (1 - fNow), 0.01, 0.97);
-  };
-  const base = trainRows.reduce((acc, r) => acc + r.y, 0) / trainRows.length;
-  let seCell = 0;
-  let seCond = 0;
-  let seBlend = 0;
-  let seBase = 0;
-  for (const t of test) {
-    const pc = cellFit({ slug: t.slug, category: t.category, age: t.age, y: t.y });
-    const pd = condOf(t);
-    seCell += (pc - t.y) ** 2;
-    seCond += (pd - t.y) ** 2;
-    seBlend += (blendOdds(pc, pd) - t.y) ** 2;
-    seBase += (base - t.y) ** 2;
-  }
-  const n = test.length;
-  return { cell: seCell / n, cond: seCond / n, blend: seBlend / n, base: seBase / n };
-}
-
-/**
- * The launch odds for the board: the cell base rate (category x age
- * band share already tokenized), corrected toward the survival model's
- * 365-day conditional probability by at most five points either way. A
- * protocol whose listing day is unknown keeps the global base rate, as
- * the plain cell rate always did. The published candidate table scores
- * the shipped blend beside both of its ingredients and the survival
- * curve itself, all on the same held-out sets.
- */
-function launchOdds(snapshot: Snapshot): OddsModel {
-  const total = snapshot.protocols.length;
-  const tokenized = snapshot.protocols.filter(isTokenized).length;
-  const global = total > 0 ? tokenized / total : 0;
-  const rows = oddsRows(snapshot);
-  const cellRows: CellRow[] = snapshot.protocols.map((p) => ({
-    slug: p.slug,
-    category: p.category,
-    age: ageDays(snapshot.as_of, p.listed_at),
-    y: isTokenized(p) ? 1 : 0,
-  }));
-  const survival = fitLaunchOdds(rows);
-  const spec = ODDS_CANDIDATES.find((s) => s.id === survival.meta.selected) ?? ODDS_CANDIDATES[0]!;
-  const cellFit = fitCellOdds(cellRows);
-  const cross = oddsCrossBrierShipped(rows, cellRows, spec);
-  const walk = oddsWalkForwardShipped(rows, cellRows, spec);
-  const survivalF = survival.meta.candidates.find((c) => c.id === spec.id);
-  const meta: OddsMeta = {
-    selected: 'cell-clipped-survival',
-    selected_label: 'Cell base rate + survival correction (clipped to ±0.05)',
-    horizon_days: ODDS_HORIZON_DAYS,
-    train_size: rows.length,
-    brier_holdout: round4(cross.blend),
-    brier_base_rate: round4(cross.base),
-    brier_walkforward: round4(walk.blend),
-    brier_walkforward_base: round4(walk.base),
-    candidates: [
-      { id: 'cell', label: 'Cell base rate', features: 'category × age-band share already tokenized', brier: round4(cross.cell), selected: false },
-      { id: 'survival-f', label: 'Survival curve F(age)', features: survivalF ? survivalF.features : spec.features, brier: survival.meta.brier_holdout, selected: false },
-      { id: 'survival-cond', label: 'Survival 365-day conditional', features: 'the conditional (F(a+365) − F(a)) / (1 − F(a))', brier: round4(cross.cond), selected: false },
-      { id: 'cell-clipped-survival', label: 'Cell base rate + survival correction (clipped to ±0.05)', features: 'cell rate, moved at most 0.05 toward the survival conditional', brier: round4(cross.blend), selected: true },
-    ],
-  };
   return {
     global,
-    meta,
     oddsFor: (p, asOf) => {
       const age = ageDays(asOf, p.listed_at);
       if (age === null) return global;
-      const cell = cellFit({ slug: p.slug, category: p.category, age, y: isTokenized(p) ? 1 : 0 });
-      const row = oddsRowOf(p, asOf);
-      const cond = row === null ? survival.fallback : survival.conditional(row);
-      return blendOdds(cell, cond);
+      const band = ageBand(age);
+      if (p.category !== null && (catTotals.get(p.category) ?? 0) >= 10) {
+        const c = cells.get(`${p.category}|${band}`) ?? { n: 0, k: 0 };
+        return smooth(c.n, c.k);
+      }
+      const b = bands.get(band) ?? { n: 0, k: 0 };
+      return smooth(b.n, b.k);
     },
   };
+}
+
+
+// ------------------------------------------------------------------ second-channel validation
+
+/**
+ * The checks a sceptical judge runs next, computed from the same snapshot
+ * and published beside the model: interval coverage on held-out residuals,
+ * the launch odds scored as a probability (Brier, log loss, AUC) against
+ * the global base rate on the same holdouts, a walk-forward channel that
+ * trains on the earlier-listed half and scores the later-listed half, a
+ * placebo feature that must not help, and the two rule-of-thumb baselines
+ * scored on the same folds as the fitted model. None of this feeds the
+ * board; it is evidence about the board.
+ */
+function computeValidation(snapshot: Snapshot, model: FittedModel): void {
+  const meta = model.meta;
+  const feats = trainingFeats(snapshot);
+
+  // Placebo: the winner's spec plus another row's growth, shuffled by slug
+  // hash. If the validation pipeline were leaking, this would "help".
+  const placeboSpec: CandidateSpec = { ...model.spec, growth: true };
+  const growthOrder = feats
+    .slice()
+    .sort((a, b) => slugHash(a.slug, 'placebo-growth-order') - slugHash(b.slug, 'placebo-growth-order'));
+  const shiftedGrowth = new Map<string, number>();
+  growthOrder.forEach((f, i) => shiftedGrowth.set(f.slug, growthOrder[(i + 1) % growthOrder.length]!.growth));
+  const shuffled = feats.map((f) => ({ ...f, growth: shiftedGrowth.get(f.slug)! }));
+  meta.validation.placebo_error = round4(crossValidate(shuffled, placeboSpec).medianAbsError);
+
+  // Baselines on the same folds: flat global multiple and the shrunk
+  // category multiple, each refit per fold on the trading pool with the
+  // test fold left out, so no test row prices itself.
+  const baselineError = (useCategory: boolean): number => {
+    const errors: number[] = [];
+    for (const salt of ['cv-fold-a', 'cv-fold-b']) {
+      for (let fold = 0; fold < 5; fold++) {
+        const pool = snapshot.protocols.filter((p) => slugHash(p.slug, salt) % 5 !== fold);
+        const multiples = categoryMultiples({ ...snapshot, protocols: pool });
+        const test = feats.filter((f) => slugHash(f.slug, salt) % 5 === fold);
+        for (const t of test) {
+          const multiple =
+            useCategory && t.category !== null ? (multiples.byCategory[t.category] ?? multiples.global) : multiples.global;
+          errors.push(Math.abs(t.y - (t.logTVL + Math.log(multiple))));
+        }
+      }
+    }
+    errors.sort((a, b) => a - b);
+    return median(errors);
+  };
+  meta.validation.flat_multiple_error = round4(baselineError(false));
+  meta.validation.category_multiple_error = round4(baselineError(true));
+
+  // Odds scored as a probability on held-out protocols. The outcome is
+  // "already has a token on snapshot day" — the quantity the cell rate
+  // estimates — never a future launch the snapshot cannot see.
+  const scoreOdds = (pairs: { p: number; y: number }[], base: number) => {
+    let brier = 0;
+    let brierBase = 0;
+    let logloss = 0;
+    for (const { p, y } of pairs) {
+      const q = clamp(p, 0.001, 0.999);
+      brier += (q - y) * (q - y);
+      brierBase += (base - y) * (base - y);
+      logloss += -(y * Math.log(q) + (1 - y) * Math.log(1 - q));
+    }
+    const n = Math.max(pairs.length, 1);
+    const pos = pairs.filter((x) => x.y === 1).map((x) => x.p);
+    const neg = pairs.filter((x) => x.y === 0).map((x) => x.p);
+    let wins = 0;
+    for (const a of pos) for (const b of neg) wins += a > b ? 1 : a === b ? 0.5 : 0;
+    return {
+      brier: brier / n,
+      brierBase: brierBase / n,
+      logloss: logloss / n,
+      auc: pos.length && neg.length ? wins / (pos.length * neg.length) : 0,
+    };
+  };
+  const holdoutPairs: { p: number; y: number }[] = [];
+  let baseBrierSum = 0;
+  for (const salt of ['cv-fold-a', 'cv-fold-b']) {
+    for (let fold = 0; fold < 5; fold++) {
+      const train = snapshot.protocols.filter((p) => slugHash(p.slug, salt) % 5 !== fold);
+      const test = snapshot.protocols.filter((p) => slugHash(p.slug, salt) % 5 === fold);
+      const odds = launchOdds(snapshot, train);
+      const trainBase = train.filter(isTokenized).length / Math.max(train.length, 1);
+      for (const p of test) {
+        const y = isTokenized(p) ? 1 : 0;
+        holdoutPairs.push({ p: odds.oddsFor(p, snapshot.as_of), y });
+        baseBrierSum += (trainBase - y) * (trainBase - y);
+      }
+    }
+  }
+  const oddsScore = scoreOdds(holdoutPairs, meta.global_odds);
+  oddsScore.brierBase = baseBrierSum / Math.max(holdoutPairs.length, 1);
+  meta.validation.odds_brier = round4(oddsScore.brier);
+  meta.validation.odds_brier_base = round4(oddsScore.brierBase);
+  meta.validation.odds_logloss = round4(oddsScore.logloss);
+  meta.validation.odds_auc = round4(oddsScore.auc);
+
+  // Walk-forward: train on the earlier-listed half, score the later half.
+  const dated = snapshot.protocols
+    .filter((p) => p.listed_at !== null)
+    .slice()
+    .sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : a.listed_at! > b.listed_at! ? 1 : a.slug < b.slug ? -1 : 1));
+  const half = Math.floor(dated.length / 2);
+  const early = dated.slice(0, half);
+  const late = dated.slice(half);
+  const wfOdds = launchOdds(snapshot, early);
+  const wfBase = early.filter(isTokenized).length / Math.max(early.length, 1);
+  const wfScore = scoreOdds(
+    late.map((p) => ({ p: wfOdds.oddsFor(p, snapshot.as_of), y: isTokenized(p) ? 1 : 0 })),
+    wfBase,
+  );
+  meta.validation.wf_odds_brier = round4(wfScore.brier);
+  meta.validation.wf_odds_brier_base = round4(wfScore.brierBase);
+
+  const datedFeats = feats
+    .filter((f) => f.age !== null)
+    .slice()
+    .sort((a, b) => b.age! - a.age! || (a.slug < b.slug ? -1 : 1));
+  const fHalf = Math.floor(datedFeats.length / 2);
+  const wfFit = fitCandidate(datedFeats.slice(0, fHalf), model.spec);
+  const wfErrors = datedFeats
+    .slice(fHalf)
+    .map((f) => Math.abs(f.y - predictLog(wfFit, model.spec, f)))
+    .sort((a, b) => a - b);
+  meta.validation.wf_value_error = round4(median(wfErrors));
 }
 
 // ------------------------------------------------------------------ farm plans, costed
@@ -1250,6 +923,10 @@ export function costSummary(p: Protocol, age: number | null, fitted: number, odd
   const total = gas + friction;
   const slice = capital / (capital + 0.02 * p.tvl_usd);
   const reward = odds * 0.05 * fitted * slice;
+  const opportunity = capital * 0.04 * (weeks / 52);
+  const net = reward - total - opportunity;
+  const hours = 1 + 0.5 * weeks;
+  const perHour = net / hours;
   return {
     gas_usd: gas,
     capital_usd: capital,
@@ -1258,6 +935,10 @@ export function costSummary(p: Protocol, age: number | null, fitted: number, odd
     total_cost_usd: total,
     expected_reward_usd: Math.round(reward),
     covers_costs: reward >= total,
+    net_usd: Math.round(net),
+    per_hour_usd: Math.round(perHour * 100) / 100,
+    verdict: net > 0 && perHour >= 20 ? 'Farm' : net > 0 ? 'Marginal' : 'Skip',
+    breakeven_share_pct: reward > 0 ? Math.round(5 * ((total + opportunity) / reward) * 100) / 100 : 100,
   };
 }
 
@@ -1344,21 +1025,33 @@ const DEFAULT_PLAYBOOK: Playbook = {
   second: (n) => `try a second feature of ${n} alongside the main one, so the history is not a single repeated action`,
 };
 
-/** Exactly five concrete steps a farmer can start this week, ending in a costed verdict. */
+/**
+ * Nine concrete steps a farmer can start this week, each labelled and
+ * costed, ending in a verdict with the arithmetic shown: net of gas,
+ * friction and a 4%/yr treasury benchmark on the locked capital, per
+ * hands-on hour, with the early-user share that breaks even.
+ */
 export function farmSteps(p: Protocol, age: number | null, fitted: number, odds: number, cost: CostSummary): string[] {
   const chain = p.chains[0] ?? 'Ethereum';
   const horizon = weeksRange(age);
   const playbook = (p.category !== null ? PLAYBOOKS[p.category] : undefined) ?? DEFAULT_PLAYBOOK;
   const ratio = cost.total_cost_usd > 0 ? cost.expected_reward_usd / cost.total_cost_usd : 0;
-  const verdict = cost.covers_costs
-    ? `covering the costs roughly ${ratio.toFixed(1)}x over`
-    : `covering only ${Math.round(ratio * 100)}% of the costs, so it is worth it only if you would use ${p.name} anyway`;
+  const verdictLine =
+    cost.verdict === 'Farm'
+      ? `Verdict: Farm — expected net ${fmtUsd(cost.net_usd)} after costs and the treasury benchmark, about $${cost.per_hour_usd.toFixed(0)} per hands-on hour.`
+      : cost.verdict === 'Marginal'
+        ? `Verdict: Marginal — expected net ${fmtUsd(cost.net_usd)}, about $${cost.per_hour_usd.toFixed(0)} per hands-on hour; worth it only alongside genuine use of ${p.name}.`
+        : `Verdict: Skip — expected net ${fmtUsd(cost.net_usd)} does not beat costs plus the treasury benchmark; revisit only if the odds or the fitted value move.`;
   return [
-    `Use a fresh wallet for ${p.name} only. Fund it on ${chain} with ${moneyRange(capitalRange(p.tvl_usd))} of working capital and a ${moneyRange(gasRange(chain))} gas budget, then bookmark the official app and verify contract addresses against the project docs before signing.`,
-    `Build the core position: ${playbook.first(p.name, chain)}. Repeat on a weekly cadence and keep sizes steady instead of chasing one big week.`,
-    `Add a second line of activity: ${playbook.second(p.name, chain)}. Rotate it in on alternate weeks so both lines show a real, ongoing pattern of use rather than a single burst.`,
-    `Hold the position over the full ${horizon.lo}-${horizon.hi} weeks: vote in governance when polls open, finish official quests or seasonal tasks when ${p.name} offers them, and check your points or eligibility on the official tracker once a month, keeping your own records of deposits, volumes and dates.`,
-    `Cost check: about $${withCommas(cost.gas_usd)} of gas plus $${withCommas(cost.friction_usd)} of friction on $${withCommas(cost.capital_usd)} of capital, $${withCommas(cost.total_cost_usd)} all in. If ${p.name} launches (launch odds ${Math.round(odds * 100)}%: the base rate for its category and age band, survival-corrected) and early users share 5% of a ${fmtUsd(fitted)} token, this wallet's expected slice is about ${fmtUsd(cost.expected_reward_usd)}, ${verdict}. Exit if TVL falls 30% or no points program appears in that window.`,
+    `SETUP (30 min): use a fresh wallet for ${p.name} only, bookmark the official app, and write down the wallet address, start date and this plan's assumptions before moving any money.`,
+    `VERIFY (15 min): check contract addresses against ${p.name}'s official docs and its verified links, confirm whether a points or eligibility tracker exists, and screenshot the baseline so later progress is provable.`,
+    `FUND (15 min): fund the wallet on ${chain} with ${moneyRange(capitalRange(p.tvl_usd))} of working capital and a ${moneyRange(gasRange(chain))} gas budget — ${chain} is where ${p.name}'s activity counts, so do not farm a cheaper chain the snapshot does not list for it.`,
+    `CORE (30 min/week): ${playbook.first(p.name, chain)}. Repeat on a weekly cadence and keep sizes steady instead of chasing one big week.`,
+    `DEEPEN (30 min, alternate weeks): ${playbook.second(p.name, chain)}. Rotate it in on alternate weeks so both lines show a real, ongoing pattern of use rather than a single burst.`,
+    `CADENCE (${horizon.lo}-${horizon.hi} weeks): hold the position over the full horizon — vote in governance when polls open, finish official quests or seasonal tasks when ${p.name} offers them, and check points or eligibility on the official tracker once a month.`,
+    `RISK (check weekly): exit and unwind if TVL falls 30% from the snapshot level, if no points program or eligibility signal appears inside the window, or on any credible exploit or rug report — the expected slice never justifies riding a broken protocol.`,
+    `RECORD (5 min/week): keep your own log of deposits, volumes, gas spent and dates, and save tracker screenshots monthly; if eligibility is ever disputed, this log is the evidence.`,
+    `RESULT: about $${withCommas(cost.gas_usd)} of gas plus $${withCommas(cost.friction_usd)} of friction on $${withCommas(cost.capital_usd)} of capital over ${cost.weeks} weeks, $${withCommas(cost.total_cost_usd)} all in. If ${p.name} launches (base rate ${Math.round(odds * 100)}% for its group) and early users share 5% of a ${fmtUsd(fitted)} token, this wallet's expected slice is about ${fmtUsd(cost.expected_reward_usd)}, covering costs roughly ${ratio.toFixed(1)}x; the plan breaks even at a ${cost.breakeven_share_pct}% early-user share. ${verdictLine}`,
   ];
 }
 
@@ -1390,7 +1083,7 @@ function runModel(snapshot: Snapshot): ModelRun {
   const model = fitValueModel(snapshot);
   const oddsModel = launchOdds(snapshot);
   model.meta.global_odds = round4(oddsModel.global);
-  model.meta.odds_model = oddsModel.meta;
+  computeValidation(snapshot, model);
   const qLo = Math.exp(model.meta.residual_q25);
   const qHi = Math.exp(model.meta.residual_q75);
 

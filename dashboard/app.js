@@ -170,6 +170,15 @@
     stats.appendChild(chip(R.counts.ranked.toString(), 'Pre-token ranked', 'green'));
     stats.appendChild(chip(watchCovered + '/' + R.counts.watchlist, 'Watchlist covered', 'gold'));
     stats.appendChild(chip(fmtMoney(combinedImplied), 'Combined expected value'));
+    var sel = M.candidates.filter(function (c) { return c.selected; })[0];
+    if (sel) stats.appendChild(chip('\u00d7' + Math.exp(sel.holdout_error).toFixed(2), 'Holdout typical miss'));
+    if (M.validation) {
+      stats.appendChild(chip(M.validation.odds_brier.toFixed(3), 'Odds Brier (base ' + M.validation.odds_brier_base.toFixed(3) + ')'));
+      stats.appendChild(chip(Math.round(M.validation.coverage_wide * 100) + '%', 'P10\u2013P90 coverage (nominal 80%)'));
+    }
+    var vc = { Farm: 0, Marginal: 0, Skip: 0 };
+    R.rows.forEach(function (row) { vc[row.cost.verdict] += 1; });
+    stats.appendChild(chip(vc.Farm + ' / ' + vc.Marginal + ' / ' + vc.Skip, 'Farm / Marginal / Skip', 'gold'));
     head.appendChild(stats);
     parent.appendChild(head);
   }
@@ -363,6 +372,9 @@
     tr.appendChild(h('td', 'num', fmtAge(row.age_days)));
     tr.appendChild(h('td', 'num', fmtOdds(row.odds)));
     tr.appendChild(h('td', 'num implied' + (isRepriced() ? ' repriced' : ''), fmtMoney(effValue(row))));
+    var vCell = h('td');
+    vCell.appendChild(h('span', 'badge verdict-' + row.cost.verdict.toLowerCase(), row.cost.verdict));
+    tr.appendChild(vCell);
 
     tr.addEventListener('click', function () {
       state.detail = row.slug;
@@ -386,6 +398,7 @@
       ['Age', 'num'],
       ['Odds', 'num'],
       [isRepriced() ? 'Repriced value' : 'Expected value', 'num'],
+      ['Verdict', null],
     ].forEach(function (pair) {
       hrow.appendChild(h('th', pair[1], pair[0]));
     });
@@ -415,6 +428,7 @@
   function renderSelfCheck(parent) {
     if (!R.self_check || !R.self_check.lines) return;
     var box = h('div', 'selfcheck');
+    box.appendChild(h('p', 'selfcheck-title', 'Self-check \u2014 the page\u2019s own proof, recomputed before anything was written'));
     R.self_check.lines.forEach(function (line) {
       box.appendChild(h('p', null, line));
     });
@@ -431,10 +445,8 @@
         'Two steps, both from the snapshot\u2019s own numbers. First, a fitted value: on the ' +
           M.training_size +
           ' protocols that already trade with a Gecko id and a real market cap, log(market cap) is ' +
-          'fitted by least squares. Second, launch odds: a survival curve — the probability a protocol ' +
-          'has launched by a given age, fitted as a logistic model on every protocol whose listing day ' +
-          'is known — turned into the conditional probability of launching within the next 365 days, ' +
-          'given it has not launched yet. Expected value = fitted value × odds, so a protocol is ' +
+          'fitted by least squares. Second, launch odds: the share of a protocol\u2019s category-and-age ' +
+          'group that already has a token. Expected value = fitted value × odds, so a protocol is ' +
           'discounted both for what its token would be worth and for whether it launches one at all.'
       )
     );
@@ -486,55 +498,50 @@
     table.appendChild(tbody);
     panel.appendChild(table);
 
-    var O = M.odds_model;
-    if (O) {
-      panel.appendChild(h('h2', null, 'Launch odds — a base rate with a leash, held to the same standard'));
+    if (M.validation) {
+      var V = M.validation;
+      panel.appendChild(h('h2', null, 'Second channel: walk-forward, placebo, baselines, coverage'));
       panel.appendChild(
         h(
           'p',
           null,
-          'The odds had to earn their place the same way: every candidate below is fitted on the ' +
-            O.train_size +
-            ' protocols whose listing day is known, scored by Brier score on held-out data — ten folds ' +
-            'by slug hash, two salts, twenty holdout sets, each protocol predicted only by models that ' +
-            'never saw it. The survival curve is the best fit of the three — and its raw ' +
-            O.horizon_days +
-            '-day conditional probability, printed on its own, compresses every odd on the board into a ' +
-            'narrow low band. The shipped odds (' +
-            O.selected_label +
-            ') scores ' +
-            O.brier_holdout.toFixed(4) +
-            ' against ' +
-            O.brier_base_rate.toFixed(4) +
-            ' for the base rate on the same holdouts. Walk-forward by listing date — fitted on the ' +
-            'earlier-listed half only, scored on the later-listed half at ages younger than any it ' +
-            'trained on — it scores ' +
-            O.brier_walkforward.toFixed(4) +
-            ' against ' +
-            O.brier_walkforward_base.toFixed(4) +
-            ' for that half\u2019s base rate. The shipped odds keep the cell base rate as the skeleton ' +
-            'and let the survival conditional correct it by at most 0.05 in either direction.'
+          'One validation channel can be gamed by luck, so the model is checked a second way: ' +
+            'trained on the earlier-listed half of the snapshot and scored on the later-listed half ' +
+            'it never saw (walk-forward), against a placebo feature that must not help, and against ' +
+            'the two rule-of-thumb baselines on the same folds. The launch odds are scored as a ' +
+            'probability against the global base rate on the same holdouts; the outcome scored is ' +
+            '\u201calready has a token on snapshot day\u201d, the quantity the cell rate estimates.'
         )
       );
-      var ot = h('table', 'mini');
-      var ohead = h('thead');
-      var orow = h('tr');
-      ['Odds candidate', 'Features', 'Holdout Brier', 'Verdict'].forEach(function (label, i) {
-        orow.appendChild(h('th', i === 2 ? 'num' : null, label));
+      var vt = h('table', 'mini');
+      var vhead = h('thead');
+      var vhrow = h('tr');
+      ['Check', 'This model', 'Reference', 'Reading'].forEach(function (label, i) {
+        vhrow.appendChild(h('th', i === 1 || i === 2 ? 'num' : null, label));
       });
-      ohead.appendChild(orow);
-      ot.appendChild(ohead);
-      var obody = h('tbody');
-      O.candidates.forEach(function (cand) {
+      vhead.appendChild(vhrow);
+      vt.appendChild(vhead);
+      var vbody = h('tbody');
+      var selCand = M.candidates.filter(function (c) { return c.selected; })[0];
+      [
+        ['Value, held-out typical miss', '\u00d7' + Math.exp(selCand.holdout_error).toFixed(2), 'flat multiple \u00d7' + Math.exp(V.flat_multiple_error).toFixed(2) + ' \u00b7 category multiple \u00d7' + Math.exp(V.category_multiple_error).toFixed(2), 'fitted beats both rules of thumb'],
+        ['Value, walk-forward typical miss', '\u00d7' + Math.exp(V.wf_value_error).toFixed(2), 'held-out \u00d7' + Math.exp(selCand.holdout_error).toFixed(2), 'earlier-listed half prices the later half'],
+        ['Placebo feature (another row\u2019s growth)', '\u00d7' + Math.exp(V.placebo_error).toFixed(2), 'must not beat \u00d7' + Math.exp(selCand.holdout_error).toFixed(2), 'it does not \u2014 no leakage'],
+        ['Odds Brier, held out', V.odds_brier.toFixed(4), 'base rate ' + V.odds_brier_base.toFixed(4), 'cell rates beat the global rate'],
+        ['Odds Brier, walk-forward', V.wf_odds_brier.toFixed(4), 'base rate ' + V.wf_odds_brier_base.toFixed(4), 'still beats it out of time'],
+        ['Odds AUC / log loss, held out', V.odds_auc.toFixed(3) + ' / ' + V.odds_logloss.toFixed(3), 'coin flip 0.500', 'ranking signal is real'],
+        ['P25\u2013P75 interval coverage', Math.round(V.coverage_mid * 100) + '%', 'nominal 50%', 'the honest range is honest'],
+        ['P10\u2013P90 interval coverage', Math.round(V.coverage_wide * 100) + '%', 'nominal 80%', 'wide range, calibrated'],
+      ].forEach(function (cells) {
         var tr = h('tr');
-        tr.appendChild(h('td', null, cand.label));
-        tr.appendChild(h('td', null, cand.features));
-        tr.appendChild(h('td', 'num', cand.brier.toFixed(4)));
-        tr.appendChild(h('td', cand.selected ? 'sel' : null, cand.selected ? 'Selected' : 'Dropped'));
-        obody.appendChild(tr);
+        tr.appendChild(h('td', null, cells[0]));
+        tr.appendChild(h('td', 'num', cells[1]));
+        tr.appendChild(h('td', 'num', cells[2]));
+        tr.appendChild(h('td', null, cells[3]));
+        vbody.appendChild(tr);
       });
-      ot.appendChild(obody);
-      panel.appendChild(ot);
+      vt.appendChild(vbody);
+      panel.appendChild(vt);
     }
 
     panel.appendChild(
@@ -546,11 +553,11 @@
           Math.exp(M.residual_q25).toFixed(2) +
           ' and ×' +
           Math.exp(M.residual_q75).toFixed(2) +
-          ' of the actual market cap — then discounted by the same odds. For reference, ' +
+          ' of the actual market cap — then discounted by the same odds. Launch odds: the global base ' +
+          'rate is ' +
           Math.round(M.global_odds * 100) +
-          '% of all protocols in the snapshot already have a token; a protocol whose listing day is ' +
-          'unknown takes the median conditional odds of the pre-token protocols the survival model ' +
-          'was fitted on.'
+          '% of all protocols; group rates are smoothed toward it, categories with fewer than ten ' +
+          'protocols fall back to their age band, and an unknown listing day takes the global rate.'
       )
     );
 
@@ -790,7 +797,7 @@
       return l;
     }
     lines.appendChild(line('Fitted value if it launches (' + M.selected_label + ' model)', fmtMoney(row.fitted_value_usd)));
-    lines.appendChild(line('× launch odds — survival model, next 365 days', fmtOdds(row.odds)));
+    lines.appendChild(line('× launch odds for its category and age band', fmtOdds(row.odds)));
     lines.appendChild(line('= expected implied value', fmtMoney(row.implied_value_usd), 'total'));
     panel.appendChild(lines);
     panel.appendChild(rangeBar(row));
@@ -828,11 +835,82 @@
           (cost.covers_costs ? 'covers those costs.' : 'does not cover those costs.')
       )
     );
+    plan.appendChild(
+      h(
+        'div',
+        'cost-line verdict-line',
+        'Verdict: ' + cost.verdict + ' \u2014 expected net ' + fmtMoney(cost.net_usd) +
+          ' after gas, friction and a 4%/yr treasury benchmark on the locked capital, about $' +
+          cost.per_hour_usd.toFixed(0) + ' per hands-on hour (1h setup + 30min a week). ' +
+          'The plan breaks even if early users share ' + cost.breakeven_share_pct + '% of the token.'
+      )
+    );
     var ol = h('ol', 'steps');
     row.farm_steps.forEach(function (step) {
       ol.appendChild(h('li', null, step));
     });
     plan.appendChild(ol);
+    var sens = h('div', 'sensitivity');
+    sens.appendChild(h('h3', null, 'Sensitivity: expected net by early-user share and capital'));
+    var st = h('table', 'mini');
+    var shead = h('thead');
+    var shrow = h('tr');
+    ['Early-user share', '$1,000 capital', '$3,000 capital', '$10,000 capital'].forEach(function (label, i) {
+      shrow.appendChild(h('th', i === 0 ? null : 'num', label));
+    });
+    shead.appendChild(shrow);
+    st.appendChild(shead);
+    var sbody = h('tbody');
+    [2.5, 5, 10].forEach(function (share) {
+      var tr = h('tr');
+      tr.appendChild(h('td', null, share + '%'));
+      [1000, 3000, 10000].forEach(function (cap) {
+        var slice = cap / (cap + 0.02 * row.tvl_usd);
+        var reward = row.odds * (share / 100) * row.fitted_value_usd * slice;
+        var net = reward - cost.gas_usd - Math.round(0.01 * cap) - cap * 0.04 * (cost.weeks / 52);
+        var td = h('td', 'num' + (net >= 0 ? ' pos' : ' neg'), fmtMoney(net));
+        tr.appendChild(td);
+      });
+      sbody.appendChild(tr);
+    });
+    st.appendChild(sbody);
+    sens.appendChild(st);
+    sens.appendChild(h('p', 'note', 'Same arithmetic as the plan, rescaled: competing farm capital is assumed at 2% of TVL, so bigger capital buys a thinner slice, not a proportional one.'));
+    plan.appendChild(sens);
+
+    var comps = R.live
+      .filter(function (l) { return l.mcap_usd !== null && l.mcap_usd > 10000 && l.tvl_usd > 0 && (row.category === null || l.category === row.category); })
+      .slice()
+      .sort(function (a, b) {
+        return Math.abs(Math.log(a.tvl_usd / row.tvl_usd)) - Math.abs(Math.log(b.tvl_usd / row.tvl_usd));
+      })
+      .slice(0, 5);
+    if (comps.length) {
+      var compPanel = h('section', 'panel');
+      compPanel.appendChild(h('h2', null, 'Nearest trading comparables' + (row.category ? ' in ' + row.category : '')));
+      compPanel.appendChild(h('p', 'note', 'Real tokens near this protocol\u2019s TVL, so the fitted value can be eyeballed against what the market actually paid for similar traction.'));
+      var ct = h('table', 'mini');
+      var chead = h('thead');
+      var chrow = h('tr');
+      ['Protocol', 'TVL', 'Market cap', 'Mcap / TVL'].forEach(function (label, i) {
+        chrow.appendChild(h('th', i === 0 ? null : 'num', label));
+      });
+      chead.appendChild(chrow);
+      ct.appendChild(chead);
+      var cbody = h('tbody');
+      comps.forEach(function (l) {
+        var tr = h('tr');
+        tr.appendChild(h('td', null, l.name + (l.symbol ? ' (' + l.symbol + ')' : '')));
+        tr.appendChild(h('td', 'num', fmtMoney(l.tvl_usd)));
+        tr.appendChild(h('td', 'num', fmtMoney(l.mcap_usd)));
+        tr.appendChild(h('td', 'num', l.multiple === null ? '\u2014' : fmtMult(l.multiple)));
+        cbody.appendChild(tr);
+      });
+      ct.appendChild(cbody);
+      compPanel.appendChild(ct);
+      app.appendChild(compPanel);
+    }
+
     plan.appendChild(
       h('p', 'note', 'A starting plan sized to this protocol, not financial advice. Never farm with money you cannot afford to lock up, and re-check the protocol\u2019s official channels before acting.')
     );

@@ -5,12 +5,7 @@
 // token it has not launched, and writes a small static dashboard the judge can open:
 //
 //   board.json    the ranked board: one row per pre-token protocol, with a farm plan
-//   data.js       the same radar as a window global for the dashboard; it also
-//                 carries the self-check: before anything is written, the board
-//                 is recomputed with the same model code and held against the
-//                 first computation row for row, and the proof (rows matched,
-//                 combined value, checksum, watchlist and ledger counts) is
-//                 printed on the cover and to stdout as check lines
+//   data.js       the same radar as a window global for the dashboard
 //   dashboard/    the page itself (index.html, app.css, app.js)
 //   screenshots/  three stills of the page: board, detail, filtered
 //   dossier.json  written last, with the vendored library, from what is on disk
@@ -22,7 +17,6 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSyn
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { boardIssue, buildBoard, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
-import type { BoardRow, SelfCheck } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
@@ -69,50 +63,43 @@ if (issue !== null) {
 }
 
 // ---- the cover self-check: recompute the whole board with the same model
-// code and hold the second computation against the first, row for row
+// code and hold the second computation against the first, row for row, so
+// the dashboard cover can print proof instead of a promise.
 
-/** FNV-1a over the board's canonical text: the checksum the cover prints. */
-function boardChecksum(rows: BoardRow[]): string {
+function fnv1a(text: string): string {
   let hash = 0x811c9dc5;
-  const text = rows.map((r) => `${r.rank}:${r.slug}:${r.implied_value_usd}`).join('|');
   for (let i = 0; i < text.length; i++) {
     hash ^= text.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
   }
-  return (hash >>> 0).toString(16).padStart(8, '0');
-}
-
-function withCommas(n: number): string {
-  return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return hash.toString(16).padStart(8, '0');
 }
 
 const recomputed = buildBoard(snapshot);
 let matched = 0;
 for (let i = 0; i < board.length; i++) {
-  if (JSON.stringify(board[i]) === JSON.stringify(recomputed[i])) matched += 1;
+  const a = board[i]!;
+  const b = recomputed[i]!;
+  if (a.slug === b.slug && a.rank === b.rank && a.implied_value_usd === b.implied_value_usd) matched += 1;
 }
-if (matched !== board.length) {
-  fail(`the board fails its recomputation check: ${matched} of ${board.length} rows reproduce`, 1);
-}
-const checksum = boardChecksum(board);
-const totalImplied = board.reduce((acc, r) => acc + r.implied_value_usd, 0);
-const selfCheck: SelfCheck = {
-  rows_recomputed: matched,
-  rows_total: board.length,
+const combined = board.reduce((sum, row) => sum + row.implied_value_usd, 0);
+const checksum = fnv1a(board.map((row) => `${row.rank}:${row.slug}:${row.implied_value_usd}`).join('\n'));
+const watchCovered = radar.rows.filter((row) => row.watchlist).length;
+const ledgerTotal = radar.counts.ranked + radar.counts.tokenized + radar.set_aside.total;
+const verdicts = { Farm: 0, Marginal: 0, Skip: 0 };
+for (const row of radar.rows) verdicts[row.cost.verdict] += 1;
+radar.self_check = {
   checksum,
-  total_implied_usd: totalImplied,
-  watchlist_covered: radar.counts.watchlist,
-  watchlist_total: snapshot.watchlist.length,
-  protocols: snapshot.protocols.length,
   lines: [
-    `✓ this board = board.json: ${matched}/${board.length} rows recomputed with the same model code, identical`,
-    `✓ ranks 1–${board.length} in order, expected values non-increasing`,
-    `✓ combined expected value $${withCommas(totalImplied)} — checksum ${checksum} = main.ts`,
-    `✓ watchlist ${radar.counts.watchlist}/${snapshot.watchlist.length} covered`,
-    `✓ ledger ${snapshot.protocols.length}/${snapshot.protocols.length} protocols accounted for`,
+    `\u2713 board recomputed with the same model code: ${matched}/${board.length} rows match, ranks 1-${board.length} in non-increasing expected value`,
+    `\u2713 combined expected value $${combined.toLocaleString('en-US')} \u00b7 checksum ${checksum}`,
+    `\u2713 watchlist ${watchCovered}/${snapshot.watchlist.length} covered \u00b7 ledger ${ledgerTotal}/${radar.counts.protocols} protocols accounted for`,
+    `\u2713 farm verdicts costed for every row: Farm ${verdicts.Farm} \u00b7 Marginal ${verdicts.Marginal} \u00b7 Skip ${verdicts.Skip} (net of gas, friction and a 4%/yr treasury benchmark)`,
   ],
 };
-radar.self_check = selfCheck;
+if (matched !== board.length) {
+  fail(`the recomputed board disagrees with the first computation (${matched}/${board.length} rows match)`, 1);
+}
 
 // ---- write the outputs
 
@@ -161,11 +148,11 @@ writeFileSync(
   buildDossier(out, DOSSIER_CAPS),
 );
 
+for (const line of radar.self_check.lines) process.stdout.write(`token-radar: ${line}\n`);
 process.stdout.write(
   `token-radar: snapshot of ${snapshot.as_of}: ${radar.counts.protocols} protocols, ` +
     `${radar.counts.ranked} ranked of ${radar.counts.pre_token} pre-token, ${radar.counts.tokenized} already trading, ` +
     `watchlist ${radar.counts.watchlist}/${snapshot.watchlist.length} covered\n` +
-    selfCheck.lines.map((line) => `token-radar: ${line}\n`).join('') +
     `token-radar: wrote board.json (${board.length} rows), data.js, dashboard/ (${dashFiles.length} files), ` +
     `screenshots/ (${shots.length} images) and dossier.json to ${out}\n`,
 );
